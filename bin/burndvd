@@ -619,6 +619,9 @@ def vol_for_dev(dev):
         pass
     return ""
 
+def norm_vol(raw):
+    return re.sub(r"[^a-z0-9]+", " ", (raw or "").casefold()).strip()
+
 def queue_volume_from_state_or_cmd(state_path, cmd):
     qp = ""
     if cmd:
@@ -643,7 +646,7 @@ def queue_volume_from_state_or_cmd(state_path, cmd):
         except Exception:
             pass
     for notes in notes_list:
-        vm = re.search(r"auto-built from\s+(\S+)", notes)
+        vm = re.search(r"auto-built from\s+(.+?)\s*$", notes)
         if vm:
             return vm.group(1).strip()
     return ""
@@ -702,7 +705,7 @@ if claim_dir_arg and os.path.isdir(claim_dir_arg):
             busy_discs.add(c_disc)
         qvol = queue_volume_from_state_or_cmd(c_state, matching_cmd or "")
         if qvol:
-            busy_volumes_cf.add(qvol.casefold())
+            busy_volumes_cf.add(norm_vol(qvol))
 
 my_pid = os.getpid()
 for ppid, cmd in procs:
@@ -718,7 +721,7 @@ for ppid, cmd in procs:
                 busy_discs.add(k)
         qvol = queue_volume_from_state_or_cmd("", cmd)
         if qvol:
-            busy_volumes_cf.add(qvol.casefold())
+            busy_volumes_cf.add(norm_vol(qvol))
     elif MAKEMKV_PROC_RE.search(cmd) and not re.search(r"\binfo\s+list\b", cmd):
         dm = MAKEMKV_DISC_RE.search(cmd)
         if dm:
@@ -828,8 +831,9 @@ if unmatched_mkv:
     still_mkv = []
     for idx, serial, vol in unmatched_mkv:
         matched_item = None
-        if vol:
-            hits = [it for it in rem_drutil if rem_vols.get(it[2], "").casefold() == vol.casefold()]
+        nvol = norm_vol(vol)
+        if nvol:
+            hits = [it for it in rem_drutil if norm_vol(rem_vols.get(it[2], "")) == nvol]
             if len(hits) == 1:
                 matched_item = hits[0]
         if matched_item is not None:
@@ -972,12 +976,13 @@ def pair_avail_with_slots(avail_items, slot_entries, drutil_to_serial):
     item_vols = {it[2]: vol_for_dev(it[2]) for it in rem_items}
     paired = []
 
-    # 1. Exact volume match when CINFO:2 returned a volume label.
+    # 1. Exact/normalized volume match when CINFO:2 returned a volume label.
     for slot in list(rem_slots):
         k, ser, svol = slot
-        if not svol:
+        nsvol = norm_vol(svol)
+        if not nsvol:
             continue
-        hits = [it for it in rem_items if item_vols.get(it[2], "").casefold() == svol.casefold()]
+        hits = [it for it in rem_items if norm_vol(item_vols.get(it[2], "")) == nsvol]
         if len(hits) == 1:
             paired.append((hits[0], slot))
             rem_items.remove(hits[0])
@@ -1009,8 +1014,8 @@ else:
     if busy_discs and busy_volumes_cf:
         for _, _, dev, _, _ in drutil_loaded:
             if dev not in busy_devs:
-                v = vol_for_dev(dev)
-                if v and v.casefold() in busy_volumes_cf:
+                v = norm_vol(vol_for_dev(dev))
+                if v and v in busy_volumes_cf:
                     busy_devs.add(dev)
     avail_drutil = []
     for item in drutil_loaded:

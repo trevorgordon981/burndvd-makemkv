@@ -80,6 +80,17 @@ def _normalize_drive_serial(serial: str | None) -> str | None:
     return cleaned.upper() if cleaned else None
 
 
+def _normalize_volume_label(vol: str | None) -> str:
+    """Normalize a disc volume label across macOS/MakeMKV punctuation differences.
+
+    macOS `diskutil` often drops hyphens/punctuation that MakeMKV keeps
+    (e.g. ``Naruto Shippuden 159 165`` vs ``Naruto Shippuden 159 - 165``).
+    """
+    if not isinstance(vol, str):
+        return ""
+    return re.sub(r"[^a-z0-9]+", " ", vol.casefold()).strip()
+
+
 def _resolved_device_from_row(
     row: dict,
     *,
@@ -510,6 +521,11 @@ def disc_slot_lock(
                 if target is not None and not isinstance(target, str)
                 else None
             ) or DEFAULT_MAKEMKVCON
+            exp_vol = (
+                _normalize_volume_label(getattr(target, "expected_volume", None))
+                if target is not None and not isinstance(target, str)
+                else ""
+            )
             resolved_lock_dir = base.resolve()
             acquired_keys = frozenset(key for key, _, _ in ordered_specs)
             seed_devices = [str(device_spec)]
@@ -525,6 +541,7 @@ def disc_slot_lock(
                     req_dev,
                     exp_dev,
                     exp_serial,
+                    exp_vol,
                     makemkvcon,
                     resolved_lock_dir,
                 )
@@ -1031,12 +1048,17 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
 
     _, exp_node = _explicit_drive_target(args)
     exp_serial = _normalize_drive_serial(_explicit_drive_serial(args))
-    if exp_node is None and exp_serial is None:
+    exp_vol = (
+        _normalize_volume_label(getattr(args, "expected_volume", None))
+        if not isinstance(args, str)
+        else ""
+    )
+    if exp_node is None and exp_serial is None and not exp_vol:
         return device
 
     makemkvcon = getattr(args, "makemkvcon", None) or DEFAULT_MAKEMKVCON
     lock_dir = _disc_lock_dir().resolve()
-    cache_key = (device, exp_node, exp_serial, makemkvcon, lock_dir)
+    cache_key = (device, exp_node, exp_serial, exp_vol, makemkvcon, lock_dir)
 
     if force_refresh:
         invalidate_resolved_device_cache(
@@ -1068,6 +1090,22 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
     except (subprocess.TimeoutExpired, OSError):
         drives = []
 
+    vol_matches = (
+        [
+            d
+            for d in drives
+            if d["has_media"] and _normalize_volume_label(d.get("volume")) == exp_vol
+        ]
+        if (drives and exp_vol)
+        else []
+    )
+
+    def _contradicts_expected_volume(row: dict) -> bool:
+        if not exp_vol or len(vol_matches) != 1:
+            return False
+        row_vol = _normalize_volume_label(row.get("volume"))
+        return bool(row_vol) and row_vol != exp_vol
+
     if drives and exp_node is not None:
         node_matches = [d for d in drives if d["device_node"] == exp_node]
         if node_matches:
@@ -1078,7 +1116,7 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
                     if d["serial"]
                     and d["serial"].casefold() == exp_serial.casefold()
                 ]
-                if exact:
+                if exact and not _contradicts_expected_volume(exact[0]):
                     chosen = exact[0]
                     resolved = _resolved_device_from_row(
                         chosen,
@@ -1103,32 +1141,33 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
                     return resolved
             loaded = [d for d in node_matches if d["has_media"]]
             chosen = loaded[0] if loaded else node_matches[0]
-            serial_ok = (
-                exp_serial is None
-                or not chosen.get("serial")
-                or chosen["serial"].casefold() == exp_serial.casefold()
-            )
-            resolved = _resolved_device_from_row(
-                chosen,
-                verified=bool(chosen.get("has_media") and serial_ok),
-                requested_device=device,
-            )
-            if resolved.verified:
-                _store_cached_resolved_device(
-                    cache_key,
-                    resolved,
+            if not _contradicts_expected_volume(chosen):
+                serial_ok = (
+                    exp_serial is None
+                    or not chosen.get("serial")
+                    or chosen["serial"].casefold() == exp_serial.casefold()
+                )
+                resolved = _resolved_device_from_row(
+                    chosen,
+                    verified=bool(chosen.get("has_media") and serial_ok),
                     requested_device=device,
-                    exp_node=exp_node,
-                    exp_serial=exp_serial,
-                    lock_dir=lock_dir,
                 )
-            else:
-                invalidate_resolved_device_cache(
-                    slot=device,
-                    device_node=exp_node,
-                    drive_serial=exp_serial,
-                )
-            return resolved
+                if resolved.verified:
+                    _store_cached_resolved_device(
+                        cache_key,
+                        resolved,
+                        requested_device=device,
+                        exp_node=exp_node,
+                        exp_serial=exp_serial,
+                        lock_dir=lock_dir,
+                    )
+                else:
+                    invalidate_resolved_device_cache(
+                        slot=device,
+                        device_node=exp_node,
+                        drive_serial=exp_serial,
+                    )
+                return resolved
 
     if drives and exp_serial is not None:
         serial_matches = [
@@ -1138,7 +1177,7 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
             and d["serial"].casefold() == exp_serial.casefold()
             and d["has_media"]
         ]
-        if serial_matches:
+        if serial_matches and not _contradicts_expected_volume(serial_matches[0]):
             resolved = _resolved_device_from_row(
                 serial_matches[0],
                 verified=True,
@@ -1153,6 +1192,22 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
                 lock_dir=lock_dir,
             )
             return resolved
+
+    if len(vol_matches) == 1:
+        resolved = _resolved_device_from_row(
+            vol_matches[0],
+            verified=True,
+            requested_device=device,
+        )
+        _store_cached_resolved_device(
+            cache_key,
+            resolved,
+            requested_device=device,
+            exp_node=exp_node,
+            exp_serial=exp_serial,
+            lock_dir=lock_dir,
+        )
+        return resolved
 
     # Fallback safety: NEVER cache unverified/fallback resolutions.
     invalidate_resolved_device_cache(

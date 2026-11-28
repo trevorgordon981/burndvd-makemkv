@@ -210,8 +210,8 @@ def _parse_ffmpeg_out_time_s(progress_stdout: str) -> float | None:
     return val
 
 
-def _probe_expected_duration_s(path: str) -> tuple[float | None, str | None]:
-    """Probe container/video-stream metadata with ffprobe; return (duration_s, error)."""
+def _probe_verify_meta(path: str) -> tuple[float | None, str | None, str | None]:
+    """Probe container/video-stream metadata; return (duration_s, video_codec, error)."""
     try:
         probe = subprocess.run(
             [
@@ -219,7 +219,7 @@ def _probe_expected_duration_s(path: str) -> tuple[float | None, str | None]:
                 "-v",
                 "error",
                 "-show_entries",
-                "format=duration:stream=codec_type,duration",
+                "format=duration:stream=codec_type,codec_name,duration",
                 "-of",
                 "json",
                 path,
@@ -229,19 +229,20 @@ def _probe_expected_duration_s(path: str) -> tuple[float | None, str | None]:
             timeout=120,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return None, f"ffprobe failed: {exc}"
+        return None, None, f"ffprobe failed: {exc}"
     if probe.returncode != 0:
-        return None, f"ffprobe exit {probe.returncode}; {(probe.stderr or '').strip()[:200]}"
+        return None, None, f"ffprobe exit {probe.returncode}; {(probe.stderr or '').strip()[:200]}"
     if (probe.stderr or "").strip():
-        return None, f"ffprobe error: {(probe.stderr or '').strip()[:200]}"
+        return None, None, f"ffprobe error: {(probe.stderr or '').strip()[:200]}"
     try:
         data = json.loads(probe.stdout or "{}")
     except (ValueError, TypeError):
-        return None, "ffprobe returned invalid JSON"
+        return None, None, "ffprobe returned invalid JSON"
     streams = data.get("streams") or []
     video_streams = [s for s in streams if s.get("codec_type") == "video"]
     if not video_streams:
-        return None, "no video stream found"
+        return None, None, "no video stream found"
+    video_codec = (video_streams[0].get("codec_name") or "").strip().lower() or None
     raw_dur = (data.get("format") or {}).get("duration")
     if raw_dur in (None, "", "N/A"):
         raw_dur = next(
@@ -253,14 +254,20 @@ def _probe_expected_duration_s(path: str) -> tuple[float | None, str | None]:
             None,
         )
     if raw_dur is None:
-        return None, "missing duration metadata"
+        return None, video_codec, "missing duration metadata"
     try:
         dur = float(raw_dur)
     except (ValueError, TypeError):
-        return None, f"invalid duration metadata: {raw_dur!r}"
+        return None, video_codec, f"invalid duration metadata: {raw_dur!r}"
     if dur <= 0:
-        return None, f"non-positive duration: {dur}"
-    return dur, None
+        return None, video_codec, f"non-positive duration: {dur}"
+    return dur, video_codec, None
+
+
+def _probe_expected_duration_s(path: str) -> tuple[float | None, str | None]:
+    """Probe container/video-stream metadata with ffprobe; return (duration_s, error)."""
+    dur, _codec, err = _probe_verify_meta(path)
+    return dur, err
 
 
 _BENIGN_FFMPEG_STDERR_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -301,41 +308,89 @@ def _filter_benign_ffmpeg_stderr(stderr_txt: str) -> str:
     return "\n".join(unexpected)
 
 
+_HWACCEL_INIT_ERROR_RE = re.compile(
+    r"(?:Failed setup for format videotoolbox_vld"
+    r"|Device creation failed"
+    r"|Cannot load.*videotoolbox"
+    r"|Unknown hwaccel.*videotoolbox"
+    r"|No device available for decoder"
+    r"|Error creating a VideoToolbox"
+    r"|Hardware acceleration.*not supported)",
+    re.IGNORECASE,
+)
+
+
+def _should_use_videotoolbox_verify(video_codec: str | None) -> bool:
+    """Use macOS VideoToolbox VLD zero-readback decode for HEVC/4K UHD verification."""
+    if sys.platform != "darwin":
+        return False
+    if (video_codec or "").strip().lower() != "hevc":
+        return False
+    flag = os.environ.get("BURNDVD_HWACCEL_VERIFY", "1").strip().lower()
+    return flag not in ("0", "false", "no", "off")
+
+
+def _is_hwaccel_init_error(stderr_txt: str) -> bool:
+    """True only when ffmpeg failed to initialize VideoToolbox (never bitstream errors)."""
+    return bool(_HWACCEL_INIT_ERROR_RE.search(stderr_txt or ""))
+
+
+def _build_verify_ffmpeg_cmd(path: str, *, use_videotoolbox_vld: bool = False) -> list[str]:
+    cmd = [
+        FFMPEG_BIN,
+        "-nostdin",
+        "-v",
+        "error",
+        "-err_detect",
+        "explode",
+        "-xerror",
+    ]
+    if use_videotoolbox_vld:
+        cmd.extend(["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"])
+    cmd.extend(["-progress", "pipe:1", "-i", path, "-f", "null", "-"])
+    return cmd
+
+
 def _verify_single(p: str) -> tuple[bool, str]:
     """Decode-verify a single MKV through strict ffmpeg null muxer and duration checks."""
+    expected_dur: float | None = None
+    video_codec: str | None = None
+    probe_err: str | None = None
+    is_real_file = os.path.isfile(p)
+    if is_real_file:
+        try:
+            file_size = os.path.getsize(p)
+        except OSError as exc:
+            file_size = -1
+            probe_err = f"stat failed: {exc}"
+        if file_size > 0:
+            expected_dur, video_codec, probe_err = _probe_verify_meta(p)
+
+    use_vt = _should_use_videotoolbox_verify(video_codec)
     r = subprocess.run(
-        [
-            FFMPEG_BIN,
-            "-nostdin",
-            "-v",
-            "error",
-            "-err_detect",
-            "explode",
-            "-xerror",
-            "-progress",
-            "pipe:1",
-            "-i",
-            p,
-            "-f",
-            "null",
-            "-",
-        ],
+        _build_verify_ffmpeg_cmd(p, use_videotoolbox_vld=use_vt),
         capture_output=True,
         text=True,
     )
     stderr_txt = (getattr(r, "stderr", "") or "").strip()
+    if use_vt and r.returncode != 0 and _is_hwaccel_init_error(stderr_txt):
+        r = subprocess.run(
+            _build_verify_ffmpeg_cmd(p, use_videotoolbox_vld=False),
+            capture_output=True,
+            text=True,
+        )
+        stderr_txt = (getattr(r, "stderr", "") or "").strip()
     if r.returncode != 0:
         return False, f"{p}: exit {r.returncode}; {stderr_txt[:240]}"
     unexpected_stderr = _filter_benign_ffmpeg_stderr(stderr_txt)
     if unexpected_stderr:
         return False, f"{p}: ffmpeg decode error: {unexpected_stderr[:240]}"
-    if os.path.isfile(p):
+    if is_real_file:
         try:
             if os.path.getsize(p) <= 0:
                 return False, f"{p}: empty file (0 bytes)"
         except OSError as exc:
             return False, f"{p}: stat failed: {exc}"
-        expected_dur, probe_err = _probe_expected_duration_s(p)
         if probe_err is not None:
             return False, f"{p}: {probe_err}"
         if expected_dur is not None and expected_dur > 0:

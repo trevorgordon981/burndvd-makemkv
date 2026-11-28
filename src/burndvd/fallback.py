@@ -18,6 +18,8 @@ from burndvd.config import C, MKVMERGE_BIN, sanitize
 from burndvd.drive import (
     _drive_idx_from_args,
     _drutil_disk_node,
+    _normalize_volume_label,
+    _resolve_drive_target,
     mount_optical_readonly,
     optical_mount_point,
     unmount_blocking_volume,
@@ -386,9 +388,13 @@ def mkvmerge_fallback_rip(
     mounted_here = False
     drive_idx = _drive_idx_from_args(args) if args is not None else None
     resolved_mount = Path(mount_path) if mount_path is not None else None
+    disk_node: str | None = None
 
     if resolved_mount is None:
-        disk_node = _drutil_disk_node(drive_idx)
+        if args is not None:
+            _drv, disk_node, _ = _resolve_drive_target(args)
+        if not disk_node:
+            disk_node = _drutil_disk_node(drive_idx)
         if not disk_node:
             return FallbackResult(
                 ok=False, error="cannot locate optical disk node for mkvmerge fallback"
@@ -406,6 +412,20 @@ def mkvmerge_fallback_rip(
             mounted_here = True
 
     try:
+        exp_vol_raw = getattr(args, "expected_volume", None) if args is not None else None
+        exp_vol = _normalize_volume_label(exp_vol_raw)
+        if exp_vol:
+            mount_vol = _normalize_volume_label(resolved_mount.name)
+            if mount_vol and mount_vol != exp_vol:
+                return FallbackResult(
+                    ok=False,
+                    error=(
+                        f"mounted volume {resolved_mount.name!r} does not match "
+                        f"expected volume {exp_vol_raw!r}; refusing mkvmerge fallback"
+                    ),
+                    mount_path=resolved_mount,
+                )
+
         eligible, reason = can_use_mkvmerge_fallback(resolved_mount)
         if not eligible:
             return FallbackResult(
@@ -438,4 +458,7 @@ def mkvmerge_fallback_rip(
         return res
     finally:
         if mounted_here:
-            unmount_blocking_volume(None, drive_idx=drive_idx)
+            if disk_node:
+                unmount_blocking_volume(None, drive_idx=None, device_node=disk_node)
+            else:
+                unmount_blocking_volume(None, drive_idx=drive_idx)
