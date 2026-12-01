@@ -75,9 +75,17 @@ def movie_filename(item: QueueItem, disc_n: int) -> str:
 
 
 def disc_n_from_label(info: dict) -> int | None:
+    label = disc_label(info)
+    m_compact = re.search(
+        r"(?<![A-Za-z0-9])(?:season|s)[\s_.:-]*\d{1,2}[\s_.:-]*(?:disc|disk|d)[\s_.:-]*0*(\d{1,2})(?=$|[^0-9])",
+        label,
+        re.IGNORECASE,
+    )
+    if m_compact:
+        return int(m_compact.group(1))
     m = re.search(
         r"(?<![A-Za-z0-9])(?:disc|disk|d)[\s_.:-]*0*(\d{1,2})(?=$|[^0-9])",
-        disc_label(info),
+        label,
         re.IGNORECASE,
     )
     return int(m.group(1)) if m else None
@@ -285,12 +293,42 @@ def existing_season_median_dur_s(
     return float(_median(durs))
 
 
+TV_GROUP_OUTLIER_RATIO = 0.85
+TV_TIGHT_CLUSTER_MIN_COUNT = 5
+TV_TIGHT_CLUSTER_RATIO = 0.80
+_TITLE_GROUP_RE = re.compile(r"^([A-Za-z]+\d+)_t\d+", re.IGNORECASE)
+
+
+def _title_group_prefix(title_meta: dict) -> str | None:
+    """Extract DVD VTS/title-set group prefix (e.g. 'B1', 'E1') from MakeMKV title metadata."""
+    if not isinstance(title_meta, dict):
+        return None
+    for key in (27, 2):
+        val = str(title_meta.get(key) or "").strip()
+        if not val:
+            continue
+        m = _TITLE_GROUP_RE.match(val)
+        if m:
+            return m.group(1).upper()
+    return None
+
+
+def _extract_title_groups(info: dict) -> dict[int, str]:
+    groups: dict[int, str] = {}
+    for tid, tmeta in (info.get("titles") or {}).items():
+        grp = _title_group_prefix(tmeta)
+        if grp:
+            groups[tid] = grp
+    return groups
+
+
 def episode_bonus_split(
     cand: list[tuple[int, int]],
     *,
     protected_ids: Iterable[int] | None = None,
     ratio: float | None = None,
     season_median_s: float | None = None,
+    title_groups: dict[int, str] | None = None,
 ) -> tuple[list[int], list[int], float | None]:
     """Split episode candidates into `(episode_ids, bonus_ids, threshold_s)`.
 
@@ -298,25 +336,69 @@ def episode_bonus_split(
     existing season median (`max(TV_MIN_DUR_S, 0.65 * season_median_s)` unless
     `season_median_s < TV_MIN_DUR_S`). Otherwise demotes short duration
     outliers (`duration_s < 0.60 * median`) to Extras once at least 3 episode
-    candidates establish a reliable runtime cluster. Titles explicitly listed
-    in `protected_ids` (for example, contracted `expected_title_ids`) are
-    never demoted.
+    candidates establish a reliable runtime cluster. Additionally, when DVD
+    title-group prefixes (`B1_` vs `E1_`) or a tight multi-episode runtime
+    cluster (>=5 episodes within +/-10% of median) identify a noticeably shorter
+    bonus featurette (e.g. 16m35s featurette alongside 22m sitcom episodes and a
+    28m extended pilot), demotes the short outlier while preserving extended
+    episodes and any `protected_ids`.
     """
     if not cand:
         return [], [], None
     protected = set(protected_ids or ())
     if season_median_s is not None and season_median_s > 0:
         low, _high, _playall = _season_episode_bounds(season_median_s)
-        thr = low if ratio is None else float(ratio) * float(season_median_s)
+        thr: float | None = low if ratio is None else float(ratio) * float(season_median_s)
         eps = sorted(t for t, d in cand if d >= thr or t in protected)
         bonus = sorted(t for t, d in cand if d < thr and t not in protected)
-        return eps, bonus, thr
-    if len(cand) < TV_OUTLIER_MIN_COUNT:
+    elif len(cand) < TV_OUTLIER_MIN_COUNT:
         return sorted(t for t, _ in cand), [], None
-    eff_ratio = TV_OUTLIER_MEDIAN_RATIO if ratio is None else ratio
-    thr = eff_ratio * _median([d for _, d in cand])
-    eps = sorted(t for t, d in cand if d >= thr or t in protected)
-    bonus = sorted(t for t, d in cand if d < thr and t not in protected)
+    else:
+        eff_ratio = TV_OUTLIER_MEDIAN_RATIO if ratio is None else ratio
+        thr = eff_ratio * _median([d for _, d in cand])
+        eps = sorted(t for t, d in cand if d >= thr or t in protected)
+        bonus = sorted(t for t, d in cand if d < thr and t not in protected)
+
+    if ratio is None and len(eps) >= 4:
+        dur_by_tid = {t: d for t, d in cand}
+        eps_set = set(eps)
+        extra_demoted: set[int] = set()
+
+        # Rule A: Dominant DVD VTS/title-group prefix (e.g. 7x B1_ episodes vs 1x shorter E1_ featurette)
+        if title_groups:
+            group_counts: dict[str, list[int]] = {}
+            for t in eps:
+                grp = title_groups.get(t)
+                if grp:
+                    group_counts.setdefault(grp, []).append(t)
+            if group_counts:
+                dom_grp, dom_tids = max(group_counts.items(), key=lambda kv: len(kv[1]))
+                if len(dom_tids) >= 3 and len(dom_tids) * 2 >= len(eps):
+                    dom_med = _median([dur_by_tid[t] for t in dom_tids])
+                    grp_thr = TV_GROUP_OUTLIER_RATIO * dom_med
+                    for t in eps:
+                        if t in protected:
+                            continue
+                        t_grp = title_groups.get(t)
+                        if t_grp and t_grp != dom_grp and dur_by_tid[t] < grp_thr:
+                            extra_demoted.add(t)
+
+        # Rule B: Tight multi-episode runtime cluster (>=5 tightly-clustered episodes within +/-10%)
+        rem_eps = [t for t in eps if t not in extra_demoted]
+        if len(rem_eps) >= TV_TIGHT_CLUSTER_MIN_COUNT + 1:
+            rem_med = _median([dur_by_tid[t] for t in rem_eps])
+            core = [dur_by_tid[t] for t in rem_eps if 0.90 * rem_med <= dur_by_tid[t] <= 1.10 * rem_med]
+            if len(core) >= TV_TIGHT_CLUSTER_MIN_COUNT:
+                core_med = _median(core)
+                tight_thr = TV_TIGHT_CLUSTER_RATIO * core_med
+                for t in rem_eps:
+                    if t not in protected and dur_by_tid[t] < tight_thr:
+                        extra_demoted.add(t)
+
+        if extra_demoted:
+            eps = sorted(eps_set - extra_demoted)
+            bonus = sorted(set(bonus) | extra_demoted)
+
     return eps, bonus, thr
 
 
@@ -453,6 +535,7 @@ def select_titles(
         cand,
         protected_ids=item.expected_title_ids,
         season_median_s=season_median_s,
+        title_groups=_extract_title_groups(info),
     )
     return eps
 
@@ -491,6 +574,7 @@ def log_title_audit(
             _cand,
             protected_ids=item.expected_title_ids,
             season_median_s=season_median_s,
+            title_groups=_extract_title_groups(info),
         )
         bonus_gate = set(_bonus_ids)
     floor = TV_MIN_DUR_S if item.type != "movie" else 0

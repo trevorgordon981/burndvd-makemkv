@@ -409,6 +409,12 @@ def probe_disc(args, *, force_refresh: bool = False) -> dict | None:
                 return None
             cinfo, titles, msgs = result
             if titles:
+                if (
+                    not isinstance(args, str)
+                    and hasattr(args, "device")
+                    and str(resolved_device) != str(getattr(args, "device", ""))
+                ):
+                    args.device = resolved_device
                 return {"cinfo": cinfo, "titles": titles, "msgs": msgs}
             invalidate_resolved_device_cache()
             if msgs_indicate_aacs_lock(msgs):

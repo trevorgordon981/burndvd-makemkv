@@ -37,6 +37,7 @@ from burndvd.drive import (
     eject,
     invalidate_resolved_device_cache,
     mark_drive_released,
+    pid_drive_claim,
     resolve_makemkv_device,
     slot_lock_scope,
 )
@@ -44,7 +45,9 @@ from burndvd.metadata import (
     _compact,
     compute_next_tv_episode,
     find_episode_plan_conflict,
+    resolve_tv_disc_episode_start,
     volume_matches_show_intent,
+    write_tv_slot_reservation,
 )
 from burndvd.models import (
     QueueItem,
@@ -283,7 +286,7 @@ def main() -> None:
             with slot_lock_scope():
                 resolved_device = resolve_makemkv_device(args)
                 args.device = resolved_device
-                with disc_slot_lock(args.device, target=args):
+                with disc_slot_lock(args.device, target=args), pid_drive_claim(args.device, target=args):
                     sys.exit(scan_titles_json(args))
         except DriveSlotConflictError as exc:
             print(f"{C.RED}{exc}; refusing to touch busy optical drive.{C.R}", file=sys.stderr)
@@ -304,6 +307,7 @@ def main() -> None:
             args.device = resolved_device
             with contextlib.ExitStack() as lock_stack:
                 lock_stack.enter_context(disc_slot_lock(args.device, target=args))
+                lock_stack.enter_context(pid_drive_claim(args.device, target=args))
                 _run_queue_session(
                     args,
                     _initial_drive_idx,
@@ -820,6 +824,23 @@ def _run_queue_session(
                 exclude_queue_file=getattr(args, "queue", None),
                 exclude_state_file=getattr(args, "state", None),
             )
+            if item.expected_disc_episodes == 0 and disc_n > 1:
+                smart_start = resolve_tv_disc_episode_start(
+                    requested_start=planned_start,
+                    disc_n=disc_n,
+                    episode_count=len(title_ids),
+                    existing_episodes=ep_info.get("existing_episodes") or (),
+                    reservations=ep_info.get("reservations") or (),
+                    pending_plans=ep_info.get("pending_plans") or (),
+                    has_explicit_contract=False,
+                )
+                if smart_start != planned_start:
+                    print(
+                        f"  {C.B}Disc {disc_n}: non-overlapping TV episode start "
+                        f"E{planned_start} → E{smart_start} ({len(title_ids)} episodes){C.R}"
+                    )
+                    planned_start = smart_start
+                    item.episode_start = smart_start
             overlap_err, _ = find_episode_plan_conflict(
                 planned_start,
                 episode_count=len(title_ids),
@@ -834,6 +855,14 @@ def _run_queue_session(
                 )
                 append_log(args, f"EPISODE_OVERLAP {item.title} :: {overlap_err}")
                 sys.exit(4)
+            write_tv_slot_reservation(
+                pid=os.getpid(),
+                title=item.title,
+                season=int(item.season),
+                target_root=str(item.target_root or target.parent),
+                episode_start=planned_start,
+                episode_count=len(title_ids),
+            )
 
         cur_item_idx = state["current_index"]
         cur_disc_idx = state["disc_index_in_item"]

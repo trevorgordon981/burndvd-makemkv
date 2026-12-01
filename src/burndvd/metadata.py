@@ -573,16 +573,29 @@ def find_episode_plan_conflict(
         try:
             p_pid = int(plan.get("pid", 0))
             p_start = int(plan.get("episode_start", 0))
+            raw_p_end = plan.get("episode_end")
+            p_end = int(raw_p_end) if raw_p_end is not None and int(raw_p_end) >= p_start else None
         except (TypeError, ValueError):
             continue
         if p_pid <= 0 or p_start <= 0:
             continue
-        if (end is not None and start <= p_start <= end) or (
-            end is None and p_start == start
-        ):
+        if p_end is not None:
+            pending_overlaps = (
+                (start <= p_end and p_start <= end)
+                if end is not None
+                else (p_start <= start <= p_end)
+            )
+        else:
+            pending_overlaps = (
+                (start <= p_start <= end)
+                if end is not None
+                else (p_start == start)
+            )
+        if pending_overlaps:
+            pending_range = f"E{p_start}-E{p_end}" if p_end is not None else f"E{p_start}"
             return (
                 f"explicit episode plan {req_label} overlaps active scanning rip "
-                f"pid {p_pid} starting at E{p_start}",
+                f"pid {p_pid} starting at {pending_range}",
                 [],
             )
         if p_start < start:
@@ -606,6 +619,79 @@ def find_episode_plan_conflict(
             )
 
     return None, blocking_pending
+
+
+def resolve_tv_disc_episode_start(
+    *,
+    requested_start: int,
+    disc_n: int | None,
+    episode_count: int,
+    existing_episodes: Iterable[int] = (),
+    reservations: Iterable[dict] = (),
+    pending_plans: Iterable[dict] = (),
+    has_explicit_contract: bool = False,
+) -> int:
+    """Compute a non-overlapping starting episode for a TV disc (especially disc_n > 1).
+
+    Prevents dual-drive simultaneous rips (e.g. S2D1 + S2D2) from both starting at
+    E01 and colliding:
+      - If Disc 1 is already on NAS (e.g. E01-E07) and no earlier disc is active,
+        Disc 2 starts at max(existing) + 1 (E08).
+      - If an earlier disc has an active slot reservation (e.g. E01-E06), Disc 2
+        starts at max(reserved_end) + 1 (E07).
+      - If Disc 1 is still scanning in-flight or hasn't been ripped yet when
+        Disc 2+ probes, computes `(disc_n - 1) * episode_count + 1` (e.g. E07 for
+        a 6-episode Disc 2, E13 for Disc 3) so both drives rip concurrently with
+        disjoint episode ranges.
+    """
+    req = int(requested_start)
+    if has_explicit_contract or episode_count <= 0 or not disc_n or int(disc_n) <= 1:
+        return req
+    dn = int(disc_n)
+    ep_cnt = int(episode_count)
+    existing_set = {int(e) for e in (existing_episodes or ()) if int(e) > 0}
+    max_existing = max(existing_set, default=0)
+
+    res_ranges: list[tuple[int, int]] = []
+    for res in reservations or ():
+        try:
+            rs = int(res.get("episode_start", 0))
+            re_ = int(res.get("episode_end", 0))
+        except (TypeError, ValueError):
+            continue
+        if rs > 0 and re_ >= rs:
+            res_ranges.append((rs, re_))
+    max_res_end = max((re_ for _, re_ in res_ranges), default=0)
+
+    has_earlier_pending = False
+    for plan in pending_plans or ():
+        try:
+            ps = int(plan.get("episode_start", 0))
+        except (TypeError, ValueError):
+            continue
+        if 0 < ps <= max(req, 1):
+            has_earlier_pending = True
+            break
+
+    est = (dn - 1) * ep_cnt + 1
+    if req <= 1:
+        if max_existing > 0 and not has_earlier_pending and not res_ranges:
+            return max_existing + 1
+        if max_res_end > 0 or max_existing > 0:
+            after_known = max(max_existing, max_res_end) + 1
+            return after_known if dn == 2 else max(after_known, est)
+        return est
+
+    # For pre-estimated starts > 1 (e.g. from auto_ripper), advance past any
+    # existing/reserved earlier-disc range that turned out larger than estimated.
+    req_end = req + ep_cnt - 1
+    overlaps_existing = any(e in existing_set for e in range(req, req_end + 1))
+    overlaps_res = any(rs <= req_end and req <= re_ for rs, re_ in res_ranges)
+    if overlaps_existing or overlaps_res:
+        after_known = max(max_existing, max_res_end) + 1
+        if after_known > req:
+            return after_known
+    return req
 
 
 def _norm_media_root(p: str, smb: str, nfs: str) -> str:

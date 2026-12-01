@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.burndvd.auto-ripper</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/python3</string>
+		<string>/Users/you/burndvd-makemkv/auto-ripper/auto_ripper.py</string>
+		<string>scan</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/Users/you/burndvd-makemkv/auto-ripper</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>BURNDVD_ROOT</key>
+		<string>/Users/you/burndvd-makemkv</string>
+		<key>BURNDVD_MEDIA_ROOT</key>
+		<string>/Volumes/Media</string>
+		<!-- Optional: enable Google Sheets catalog matching & non-destructive tracker sync -->
+		<!--
+		<key>BURNDVD_TRACKER_SHEET_ID</key>
+		<string>YOUR_GOOGLE_SHEET_ID</string>
+		<key>GOOGLE_WORKSPACE_CLI_CONFIG_DIR</key>
+		<string>/Users/you/.config/gws</string>
+		<key>GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND</key>
+		<string>file</string>
+		-->
+	</dict>
+	<key>WatchPaths</key>
+	<array>
+		<string>/Volumes</string>
+	</array>
+	<key>StartInterval</key>
+	<integer>60</integer>
+	<key>ThrottleInterval</key>
+	<integer>3</integer>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/Users/you/logs/auto-ripper.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/you/logs/auto-ripper.err.log</string>
+	<key>Umask</key>
+	<integer>63</integer>
+</dict>
+</plist>

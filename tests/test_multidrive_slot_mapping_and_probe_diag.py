@@ -1001,3 +1001,57 @@ class TestProbeDiscDiagnosticSurfacing(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_probe_persists_resolved_device_and_info_list_timeout_ge_45(monkeypatch, tmp_path):
+    """Regression: resolve_makemkv_device uses >=45s timeout for 2+ BD drives, and
+    probe_disc persists a remapped resolved_device back onto args.device so rip_disc
+    never falls back to an unverified wrong disc:0 slot."""
+    import types
+    captured_timeouts = []
+    drv_out = (
+        'DRV:0,2,999,12,"BD-RE HL-DT-ST BD-RE BU40N 1.03 MO8Q4283637","Naruto Shippuden 235 241","/dev/rdisk5"\n'
+        'DRV:1,2,999,12,"BD-RE HL-DT-ST BD-RE BU40N 1.03 MOEQ41G4438","Naruto Shippuden 242 248","/dev/rdisk6"\n'
+    )
+
+    def fake_run(cmd, **kwargs):
+        captured_timeouts.append(kwargs.get("timeout"))
+        return types.SimpleNamespace(returncode=0, stdout=drv_out, stderr="")
+
+    monkeypatch.setenv("BURNDVD_LOCK_DIR", str(tmp_path / "locks"))
+    monkeypatch.setenv("BURNDVD_DRIVE_DEVICE", "/dev/disk6")
+    monkeypatch.setenv("BURNDVD_DRIVE_SERIAL", "002603490860")
+    monkeypatch.setattr(drive.subprocess, "run", fake_run)
+
+    args = types.SimpleNamespace(
+        device="disc:0",
+        expected_volume="Naruto Shippuden 242 248",
+        makemkvcon="/Applications/MakeMKV.app/Contents/MacOS/makemkvcon",
+        state=str(tmp_path / "state.json"),
+        log=str(tmp_path / "run.log"),
+        min_length=120,
+    )
+    with drive.slot_lock_scope():
+        resolved = drive.resolve_makemkv_device(args)
+        assert str(resolved) == "disc:1"
+        assert captured_timeouts and captured_timeouts[0] >= 45
+
+    class _FakeProc:
+        returncode = 0
+        def __init__(self, lines):
+            self.stdout = iter(lines)
+        def wait(self, timeout=None):
+            return 0
+
+    probe_lines = [
+        'CINFO:2,0,"Naruto Shippuden 242 - 248"\n',
+        'TINFO:0,9,0,"0:23:35"\n',
+        'TINFO:0,10,0,"5.6 GB"\n',
+    ]
+    monkeypatch.setattr(probe, "_optical_mounts", lambda: [])
+    monkeypatch.setattr(probe.subprocess, "Popen", lambda *a, **k: _FakeProc(probe_lines))
+
+    with drive.slot_lock_scope():
+        info = probe.probe_disc(args)
+        assert info and info.get("titles")
+        assert str(args.device) == "disc:1"

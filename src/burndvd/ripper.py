@@ -28,6 +28,7 @@ from burndvd.config import (
     FFPROBE_BIN,
     LOCAL_STAGING_BASE,
     MAX_NONINTERACTIVE_RETRIES,
+    MKVMERGE_BIN,
     MAX_RESPINS,
     NFS_MEDIA_PREFIX,
     PLAYALL_MIN_TOTAL_S,
@@ -335,7 +336,80 @@ def _is_hwaccel_init_error(stderr_txt: str) -> bool:
     return bool(_HWACCEL_INIT_ERROR_RE.search(stderr_txt or ""))
 
 
-def _build_verify_ffmpeg_cmd(path: str, *, use_videotoolbox_vld: bool = False) -> list[str]:
+_NON_MONOTONIC_DTS_RE = re.compile(
+    r"^\[null @ (?:0x)?[0-9a-fA-F]+\] Application provided invalid, "
+    r"non monotonically increasing dts to muxer in stream \d+:.*$"
+)
+
+
+def _is_only_non_monotonic_dts_stderr(stderr_txt: str) -> bool:
+    """True iff non-benign stderr contains ONLY ffmpeg null-muxer non-monotonic DTS lines.
+
+    Any genuine decode, bitstream, container, or truncation error causes this
+    check to return False so verification still fails closed.
+    """
+    remaining = _filter_benign_ffmpeg_stderr(stderr_txt)
+    if not remaining:
+        return False
+    matched_dts = False
+    prev_dts = False
+    for raw_line in remaining.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _NON_MONOTONIC_DTS_RE.match(line):
+            matched_dts = True
+            prev_dts = True
+            continue
+        if prev_dts and _FFMPEG_REPEAT_LINE_RE.match(line):
+            prev_dts = False
+            continue
+        return False
+    return matched_dts
+
+
+def _remux_mkv_timestamps_lossless(path: str) -> tuple[bool, str]:
+    """Losslessly remux an MKV via mkvmerge in place to normalize DVD/MPEG-2 timestamps."""
+    mkvm = MKVMERGE_BIN
+    if not mkvm or not (
+        (os.path.isfile(mkvm) and os.access(mkvm, os.X_OK)) or shutil.which(mkvm)
+    ):
+        return False, "mkvmerge binary unavailable"
+    src = Path(path)
+    tmp = src.parent / f".{src.name}.dtsfix.{os.getpid()}.mkv"
+    try:
+        tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        res = subprocess.run(
+            [mkvm, "-q", "-o", str(tmp), str(src)],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode not in (0, 1):
+            tmp.unlink(missing_ok=True)
+            msg = (res.stderr or res.stdout or "").strip()[:200]
+            return False, f"mkvmerge exit {res.returncode}: {msg}"
+        if not tmp.is_file() or tmp.stat().st_size <= 0:
+            tmp.unlink(missing_ok=True)
+            return False, "mkvmerge produced empty output"
+        os.replace(tmp, src)
+        return True, ""
+    except OSError as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False, f"mkvmerge remux failed: {exc}"
+
+
+def _build_verify_ffmpeg_cmd(
+    path: str,
+    *,
+    use_videotoolbox_vld: bool = False,
+    relax_dts_muxer: bool = False,
+) -> list[str]:
     cmd = [
         FFMPEG_BIN,
         "-nostdin",
@@ -347,8 +421,36 @@ def _build_verify_ffmpeg_cmd(path: str, *, use_videotoolbox_vld: bool = False) -
     ]
     if use_videotoolbox_vld:
         cmd.extend(["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"])
-    cmd.extend(["-progress", "pipe:1", "-i", path, "-f", "null", "-"])
+    if relax_dts_muxer:
+        cmd.extend(["-fflags", "+genpts"])
+    cmd.extend(["-progress", "pipe:1", "-i", path])
+    if relax_dts_muxer:
+        cmd.extend(["-fps_mode", "passthrough"])
+    cmd.extend(["-f", "null", "-"])
     return cmd
+
+
+def _run_verify_ffmpeg(
+    p: str, *, use_vt: bool, relax_dts_muxer: bool = False
+) -> tuple[subprocess.CompletedProcess, str]:
+    r = subprocess.run(
+        _build_verify_ffmpeg_cmd(
+            p, use_videotoolbox_vld=use_vt, relax_dts_muxer=relax_dts_muxer
+        ),
+        capture_output=True,
+        text=True,
+    )
+    stderr_txt = (getattr(r, "stderr", "") or "").strip()
+    if use_vt and r.returncode != 0 and _is_hwaccel_init_error(stderr_txt):
+        r = subprocess.run(
+            _build_verify_ffmpeg_cmd(
+                p, use_videotoolbox_vld=False, relax_dts_muxer=relax_dts_muxer
+            ),
+            capture_output=True,
+            text=True,
+        )
+        stderr_txt = (getattr(r, "stderr", "") or "").strip()
+    return r, stderr_txt
 
 
 def _verify_single(p: str) -> tuple[bool, str]:
@@ -367,22 +469,28 @@ def _verify_single(p: str) -> tuple[bool, str]:
             expected_dur, video_codec, probe_err = _probe_verify_meta(p)
 
     use_vt = _should_use_videotoolbox_verify(video_codec)
-    r = subprocess.run(
-        _build_verify_ffmpeg_cmd(p, use_videotoolbox_vld=use_vt),
-        capture_output=True,
-        text=True,
-    )
-    stderr_txt = (getattr(r, "stderr", "") or "").strip()
-    if use_vt and r.returncode != 0 and _is_hwaccel_init_error(stderr_txt):
-        r = subprocess.run(
-            _build_verify_ffmpeg_cmd(p, use_videotoolbox_vld=False),
-            capture_output=True,
-            text=True,
-        )
-        stderr_txt = (getattr(r, "stderr", "") or "").strip()
+    r, stderr_txt = _run_verify_ffmpeg(p, use_vt=use_vt, relax_dts_muxer=False)
+    unexpected_stderr = _filter_benign_ffmpeg_stderr(stderr_txt)
+
+    if (r.returncode != 0 or unexpected_stderr) and _is_only_non_monotonic_dts_stderr(stderr_txt):
+        # DVD MPEG-2 soft-telecine / VOB cell splices frequently trigger null-muxer
+        # non-monotonic DTS warnings with zero decode corruption. Losslessly remux via
+        # mkvmerge to normalize timestamps for smooth seeking, then re-verify strictly.
+        if is_real_file:
+            remux_ok, _remux_err = _remux_mkv_timestamps_lossless(p)
+            if remux_ok:
+                expected_dur, video_codec, probe_err = _probe_verify_meta(p)
+                use_vt = _should_use_videotoolbox_verify(video_codec)
+        r, stderr_txt = _run_verify_ffmpeg(p, use_vt=use_vt, relax_dts_muxer=False)
+        unexpected_stderr = _filter_benign_ffmpeg_stderr(stderr_txt)
+        if (r.returncode != 0 or unexpected_stderr) and _is_only_non_monotonic_dts_stderr(stderr_txt):
+            r, stderr_txt = _run_verify_ffmpeg(p, use_vt=use_vt, relax_dts_muxer=True)
+            unexpected_stderr = _filter_benign_ffmpeg_stderr(stderr_txt)
+            if r.returncode == 0 and unexpected_stderr and _is_only_non_monotonic_dts_stderr(stderr_txt):
+                unexpected_stderr = ""
+
     if r.returncode != 0:
         return False, f"{p}: exit {r.returncode}; {stderr_txt[:240]}"
-    unexpected_stderr = _filter_benign_ffmpeg_stderr(stderr_txt)
     if unexpected_stderr:
         return False, f"{p}: ffmpeg decode error: {unexpected_stderr[:240]}"
     if is_real_file:

@@ -120,7 +120,9 @@ def verify_stream_integrity(
             f"corrupt/truncated stream (ffmpeg exit {out.returncode}: {stderr_txt[:160]})",
         )
     if stderr_txt:
-        return False, f"corrupt/truncated stream ({stderr_txt[:160]})"
+        from burndvd.ripper import _is_only_non_monotonic_dts_stderr
+        if not _is_only_non_monotonic_dts_stderr(stderr_txt):
+            return False, f"corrupt/truncated stream ({stderr_txt[:160]})"
     if expected_dur is not None and expected_dur > 0:
         read_s = _parse_ffmpeg_out_time_s(getattr(out, "stdout", "") or "")
         if read_s is not None:

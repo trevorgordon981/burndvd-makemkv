@@ -188,6 +188,16 @@ ocr_mkv("/Volumes/Media/TV Shows/Example Show/Season 01/Example Show - S01E01.mk
 - **Durable Physical-Disc Receipt Ledger:** SHA-256 title-table fingerprints are recorded to an `flock`+`fsync` JSONL ledger only after `ffmpeg` decode verification passes, blocking accidental duplicate disc publication.
 - **Isolated Review Quarantine & Slim-Tray Protection:** Re-rips of occupied TV episode ranges route into fingerprint-scoped directories outside all TV libraries; non-motorized slim drives (e.g. LG BU40N) skip tray-eject respins.
 - **Fail-Closed Unencrypted-BD Fallback & Accurate `checkrip` Attribution:** `fallback.py` requires `BDMV/PLAYLIST` with `AACS/` absent and `ffprobe` validation; `checkrip` runs a global hardware-identity matching pass before any unambiguous label fallback so duplicate volume labels cannot steal another drive's row.
+- **Stable N-Drive Slot Identity & Simultaneous TV-DVD Rips:** Separates physical optical serials (`BURNDVD_DRIVE_SERIAL`) from USB bridge serials (`BURNDVD_USB_SERIAL`) with a persistent `0600` slot-identity map so 2, 3, or N identical USB optical drives never misroute or collide when MakeMKV shifts `disc:N` indices. Includes Fox DVD DTS verification tolerance and live cross-drive TV slot-reservation awareness for concurrent dual-drive TV-DVD ripping.
+
+## Zero-Touch `auto-ripper` Daemon
+
+For fully unattended "insert disc and walk away" ripping on macOS, [`auto-ripper/`](auto-ripper/README.md) provides a pure-stdlib `launchd` daemon (`WatchPaths` on `/Volumes` + periodic fallback scan):
+
+- Strictly verifies mounted volumes are physical optical video discs (rejects SMB/NFS shares, local volumes, and non-video discs) with fast mount-settle debouncing and OS `flock` launch guards.
+- Pins each drive by physical optical + USB bridge serial via `drive_monitor.py` (read-only monitoring; never invokes `makemkvcon` while rips are active).
+- Normalizes noisy studio volume labels and matches against an optional cached reference catalog + persistent alias store (`catalog_matcher.py`), skips duplicates already in the library, coordinates concurrent TV-DVD disc launches, and puts defective discs on a persistent `0600` cooldown.
+- Includes a ready-to-customize LaunchAgent template ([`auto-ripper/com.burndvd.auto-ripper.plist.example`](auto-ripper/com.burndvd.auto-ripper.plist.example)) and full unit tests (`pytest auto-ripper/tests`).
 
 ## Configuration (Environment Variables)
 
@@ -199,6 +209,7 @@ ocr_mkv("/Volumes/Media/TV Shows/Example Show/Season 01/Example Show - S01E01.mk
 | `BURNDVD_LOCK_DIR` | `~/.cache/burndvd/locks` | Host-local season lock directory |
 | `BURNDVD_RECEIPTS_PATH` | `~/.local/state/burndvd/disc-receipts.jsonl` | Durable JSONL receipt ledger |
 | `BURNDVD_NO_EXTRAS` | *(unset)* | Set to `1` to skip TV bonus/extra titles by default |
+| `BURNDVD_POST_EJECT_HOOKS` | *(unset)* | Optional JSON array of detached post-eject hook argv lists |
 | `BURNDVD_SLACK_WEBHOOK` | *(unset)* | Optional Slack Incoming Webhook URL for failure alerts |
 | `SUBOCR_VENV` | `~/.local/share/subocr/venv` | PyObjC virtual environment for Apple Vision OCR |
 
@@ -210,7 +221,7 @@ src/burndvd/
   config.py          Env-var overrides, binary discovery, thresholds, sticky user config
   models.py          QueueItem, TitleInfo, TrackInfo, RipResult, FallbackResult, CSV/state I/O
   metadata.py        Volume-label inference, strict show-intent matching, TV episode contracts & slot reservations
-  drive.py           Drive enumeration, BU40N slim-tray guard, targeted unmount/eject/respin
+  drive.py           Drive enumeration, N-drive serial/slot identity, BU40N slim-tray guard, targeted unmount/eject/respin
   probe.py           MakeMKV robot-mode probing, disc fingerprinting, ffprobe helpers
   selection.py       Play-All detection, structural corroboration, frame MD5 verify, chapter splitting
   fallback.py        Fail-closed unencrypted-BD mkvmerge remux & ffprobe verification engine
@@ -220,6 +231,7 @@ src/burndvd/
   watch.py           Multi-drive TV box-set watch engine (intent binding, per-season locks, session isolation)
   subocr/            PGS + DVD VobSub RLE decoders, Apple Vision OCR bridge, atomic SRT writer
   cli/               burndvd-queue, watch, checkrip, stoprip, doctor, rip-progress, subocr, metadata CLIs
+auto-ripper/         Zero-touch macOS launchd auto-ripper daemon, N-drive monitor, catalog matcher, and tests
 bin/                 burndvd, discinfo, ejectdisc, subocr shell wrappers
 examples/            synthetic_demo.py (zero-hardware demo) & subocr-shows.json
 ```

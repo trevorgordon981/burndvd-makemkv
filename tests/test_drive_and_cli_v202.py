@@ -27,6 +27,7 @@ def _write_exec(path: Path, content: str) -> Path:
 
 def _two_drive_drutil_runner(calls: list[list[str]], *, drive2_node: str = "/dev/disk9"):
     """Return a subprocess.run side_effect for a 2-drive host (drive 1 empty, drive 2 loaded)."""
+    state = {"ejected": False}
 
     def _run(cmd, *args, **kwargs):
         calls.append(list(cmd))
@@ -46,6 +47,12 @@ def _two_drive_drutil_runner(calls: list[list[str]], *, drive2_node: str = "/dev
                 stderr="",
             )
         if cmd == [drive.DRUTIL_BIN, "status", "-drive", "2"]:
+            if state["ejected"]:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=" Vendor   Product           Rev\n HL-DT-ST BD-RE BU40N       1.03\n\n           Type: No Media Inserted\n",
+                    stderr="",
+                )
             return SimpleNamespace(
                 returncode=0,
                 stdout=(
@@ -58,9 +65,12 @@ def _two_drive_drutil_runner(calls: list[list[str]], *, drive2_node: str = "/dev
             )
         if cmd[:3] == [drive.DRUTIL_BIN, "-drive", "2"] and cmd[3:] in (
             ["eject"],
+            ["tray", "open"],
             ["tray", "eject"],
             ["tray", "close"],
         ):
+            if cmd[3:] != ["tray", "close"]:
+                state["ejected"] = True
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if cmd[:3] == [drive.DRUTIL_BIN, "-drive", "1"]:
             raise AssertionError(f"must never operate on empty drive 1: {cmd}")
@@ -105,7 +115,18 @@ class TestTwoDrivePhysicalTargeting(unittest.TestCase):
             self.assertTrue(status["media_present"])
             self.assertTrue(drive.disc_present(args))
             self.assertTrue(drive.eject_disc(args))
-            drive.eject(args)
+        calls_eject_wrapper: list[list[str]] = []
+        with mock.patch.dict(
+            os.environ,
+            {
+                drive.DRUTIL_DRIVE_ENV: "2",
+                drive.DRIVE_DEVICE_ENV: "/dev/disk9",
+            },
+        ), mock.patch.object(
+            drive.subprocess, "run", side_effect=_two_drive_drutil_runner(calls_eject_wrapper)
+        ):
+            self.assertTrue(drive.eject(args))
+        calls.extend(calls_eject_wrapper)
 
         self.assertIn([drive.DRUTIL_BIN, "-drive", "2", "eject"], calls)
         for cmd in calls:
@@ -167,6 +188,79 @@ class TestTwoDrivePhysicalTargeting(unittest.TestCase):
             self.assertIsNone(drive.drutil_drive_index(args))
             self.assertFalse(drive.eject_disc(args))
         self.assertEqual([c for c in calls if "eject" in c], [])
+
+    def test_eject_falls_back_to_tray_open_and_emits_verified_marker(self):
+        import io
+        calls: list[list[str]] = []
+        state = {"tray_opened": False}
+
+        def _runner(cmd, *args, **kwargs):
+            calls.append(list(cmd))
+            if cmd == [drive.DRUTIL_BIN, "status", "-drive", "2"]:
+                if state["tray_opened"]:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=" Vendor   Product           Rev\n HL-DT-ST BD-RE BU40N       1.03\n\n           Type: No Media Inserted\n",
+                        stderr="",
+                    )
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=" Vendor   Product           Rev\n HL-DT-ST BD-RE BU40N       1.03\n\n           Type: BD-ROM               Name: /dev/disk6\n",
+                    stderr="",
+                )
+            if cmd == [drive.DRUTIL_BIN, "-drive", "2", "eject"]:
+                # Simulates drutil eject exiting 0 while BU40N tray stayed shut
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if cmd == [drive.DRUTIL_BIN, "-drive", "2", "tray", "open"]:
+                state["tray_opened"] = True
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        args = SimpleNamespace(device="disc:0")
+        buf = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {drive.DRUTIL_DRIVE_ENV: "2", drive.DRIVE_DEVICE_ENV: "/dev/disk6"},
+        ), mock.patch.object(drive.subprocess, "run", side_effect=_runner), mock.patch.object(
+            drive.time, "sleep"
+        ), mock.patch("sys.stdout", buf):
+            ok = drive.eject_disc(args)
+
+        self.assertTrue(ok)
+        self.assertIn([drive.DRUTIL_BIN, "-drive", "2", "eject"], calls)
+        self.assertIn([drive.DRUTIL_BIN, "-drive", "2", "tray", "open"], calls)
+        self.assertIn(drive.DISC_EJECTED_MARKER, buf.getvalue())
+        self.assertNotIn("WARNING: disc eject failed", buf.getvalue())
+
+    def test_eject_returns_false_and_warns_when_disc_remains_in_drive(self):
+        import io
+        calls: list[list[str]] = []
+
+        def _stuck_runner(cmd, *args, **kwargs):
+            calls.append(list(cmd))
+            if cmd == [drive.DRUTIL_BIN, "status", "-drive", "2"]:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=" Vendor   Product           Rev\n HL-DT-ST BD-RE BU40N       1.03\n\n           Type: BD-ROM               Name: /dev/disk6\n",
+                    stderr="",
+                )
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        args = SimpleNamespace(device="disc:0")
+        buf = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {drive.DRUTIL_DRIVE_ENV: "2", drive.DRIVE_DEVICE_ENV: "/dev/disk6"},
+        ), mock.patch.object(drive.subprocess, "run", side_effect=_stuck_runner), mock.patch.object(
+            drive.time, "sleep"
+        ), mock.patch("sys.stdout", buf):
+            ok = drive.eject_disc(args)
+
+        self.assertFalse(ok)
+        self.assertIn([drive.DRUTIL_BIN, "-drive", "2", "tray", "open"], calls)
+        self.assertIn([drive.DISKUTIL_BIN, "eject", "force", "/dev/disk6"], calls)
+        self.assertIn(drive.DISC_EJECT_FAILED_MARKER, buf.getvalue())
+        self.assertNotIn(drive.DISC_EJECTED_MARKER, buf.getvalue())
 
     def test_wrapper_exports_drive_2_and_disk9_to_child_ripqueue_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -300,6 +394,7 @@ sys.exit(0)
                 [
                     [drive.DRUTIL_BIN, "status", "-drive", "2"],
                     [drive.DRUTIL_BIN, "-drive", "2", "eject"],
+                    [drive.DRUTIL_BIN, "status", "-drive", "2"],
                 ],
             )
 
@@ -342,6 +437,126 @@ class TestBurndvdHelpCli(unittest.TestCase):
                     probe_log.exists(),
                     f"help invocation must not probe optical drives or processes: {argv}",
                 )
+
+
+
+
+class TestPostEjectNotificationKick(unittest.TestCase):
+    def test_eject_calls_trigger_on_verified_eject_and_eject_failed(self):
+        # Verified eject -> calls _trigger_post_eject_notifications once
+        calls: list[list[str]] = []
+        with mock.patch.dict(
+            os.environ,
+            {drive.DRUTIL_DRIVE_ENV: "2", drive.DRIVE_DEVICE_ENV: "disk9"},
+            clear=False,
+        ), mock.patch.object(
+            drive.subprocess, "run", side_effect=_two_drive_drutil_runner(calls)
+        ), mock.patch.object(
+            drive, "_trigger_post_eject_notifications"
+        ) as mock_kick:
+            self.assertTrue(drive.eject(SimpleNamespace(device="disc:0", no_eject=False)))
+            mock_kick.assert_called_once()
+
+        # Eject failed -> prints warning AND still calls _trigger_post_eject_notifications once
+        def _stuck_runner(cmd, *args, **kwargs):
+            if cmd == [drive.DRUTIL_BIN, "status", "-drive", "2"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        " Vendor   Product           Rev\n"
+                        " HL-DT-ST BD-RE BU40N       1.03\n\n"
+                        "           Type: BD-ROM               Name: /dev/disk9\n"
+                    ),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="busy")
+
+        with mock.patch.dict(
+            os.environ,
+            {drive.DRUTIL_DRIVE_ENV: "2", drive.DRIVE_DEVICE_ENV: "disk9"},
+            clear=False,
+        ), mock.patch.object(
+            drive.subprocess, "run", side_effect=_stuck_runner
+        ), mock.patch.object(
+            drive, "_verify_drive_empty", return_value=False
+        ), mock.patch.object(
+            drive, "_trigger_post_eject_notifications"
+        ) as mock_kick:
+            self.assertFalse(drive.eject(SimpleNamespace(device="disc:0", no_eject=False)))
+            mock_kick.assert_called_once()
+
+        # no_eject=True -> does NOT call _trigger_post_eject_notifications
+        with mock.patch.object(drive, "_trigger_post_eject_notifications") as mock_kick:
+            self.assertFalse(drive.eject(SimpleNamespace(device="disc:0", no_eject=True)))
+            mock_kick.assert_not_called()
+
+    def test_trigger_helper_respects_disable_env_and_launches_detached(self):
+        # Respects BURNDVD_NO_NOTIFY_KICK=1
+        with mock.patch.dict(os.environ, {drive.POST_EJECT_NOTIFY_DISABLE_ENV: "1"}, clear=False), mock.patch.object(
+            drive, "_is_under_pytest", return_value=False
+        ), mock.patch.object(drive.subprocess, "Popen") as mock_popen:
+            self.assertEqual(drive._trigger_post_eject_notifications(), 0)
+            mock_popen.assert_not_called()
+
+        # Launches both detached commands when guards are clear and scripts exist
+        spawned: list[tuple[list[str], dict]] = []
+
+        def _fake_popen(cmd, **kwargs):
+            spawned.append((cmd, kwargs))
+            return mock.MagicMock()
+
+        sample_hooks = (
+            ("/usr/bin/python3", "/opt/hooks/watcher.py", "--poll-once"),
+            ("/usr/bin/python3", "/opt/hooks/notify.py", "--poll"),
+        )
+        env_clean = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in (drive.POST_EJECT_NOTIFY_DISABLE_ENV, drive.POST_EJECT_NOTIFY_COMMANDS_ENV)
+        }
+        with mock.patch.dict(os.environ, env_clean, clear=True), mock.patch.object(
+            drive, "POST_EJECT_NOTIFY_COMMANDS", sample_hooks
+        ), mock.patch.object(
+            drive, "_is_under_pytest", return_value=False
+        ), mock.patch.object(drive.os.path, "isfile", return_value=True), mock.patch.object(
+            drive.subprocess, "Popen", side_effect=_fake_popen
+        ):
+            count = drive._trigger_post_eject_notifications()
+        self.assertEqual(count, 2)
+        self.assertEqual(len(spawned), 2)
+        self.assertEqual(spawned[0][0][-2:], ["/opt/hooks/watcher.py", "--poll-once"])
+        self.assertEqual(spawned[1][0][-2:], ["/opt/hooks/notify.py", "--poll"])
+        for _, kw in spawned:
+            self.assertIs(kw["stdin"], subprocess.DEVNULL)
+            self.assertIs(kw["stdout"], subprocess.DEVNULL)
+            self.assertIs(kw["stderr"], subprocess.DEVNULL)
+            self.assertTrue(kw["start_new_session"])
+
+        # Supports BURNDVD_POST_EJECT_HOOKS JSON env var
+        spawned.clear()
+        env_hooks = dict(env_clean)
+        env_hooks[drive.POST_EJECT_NOTIFY_COMMANDS_ENV] = json.dumps(
+            [["/usr/bin/python3", "/opt/hooks/custom.py", "--ping"]]
+        )
+        with mock.patch.dict(os.environ, env_hooks, clear=True), mock.patch.object(
+            drive, "_is_under_pytest", return_value=False
+        ), mock.patch.object(drive.os.path, "isfile", return_value=True), mock.patch.object(
+            drive.subprocess, "Popen", side_effect=_fake_popen
+        ):
+            count = drive._trigger_post_eject_notifications()
+        self.assertEqual(count, 1)
+        self.assertEqual(spawned[0][0], ["/usr/bin/python3", "/opt/hooks/custom.py", "--ping"])
+
+        # Tolerates OSError cleanly
+        with mock.patch.dict(os.environ, env_clean, clear=True), mock.patch.object(
+            drive, "POST_EJECT_NOTIFY_COMMANDS", sample_hooks
+        ), mock.patch.object(
+            drive, "_is_under_pytest", return_value=False
+        ), mock.patch.object(drive.os.path, "isfile", return_value=True), mock.patch.object(
+            drive.subprocess, "Popen", side_effect=OSError("spawn fail")
+        ):
+            self.assertEqual(drive._trigger_post_eject_notifications(), 0)
 
 
 if __name__ == "__main__":

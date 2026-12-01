@@ -64,7 +64,7 @@ run_logged_pty() {
 p = select.poll()
 p.register(sys.stdout.fileno(), select.POLLERR | select.POLLHUP)
 p.poll()' \
-        | /usr/bin/script -q "$log_path" "$@"
+        | /usr/bin/script -q -F "$log_path" "$@"
 }
 
 if [ "${1:-}" = "--internal-pty-run" ]; then
