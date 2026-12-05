@@ -98,6 +98,13 @@ BUILTIN_STUDIO_ALIASES: dict[str, str] = {
     "rotk": "The Lord of the Rings: The Return of the King",
 }
 
+SEASON_WORD_SUFFIX_RE = re.compile(
+    r"(?:[\s._-]+(?:the[\s._-]+)?(?:complete[\s._-]+)?(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|1st|2nd|3rd|4th|5th|6th|7th|8th|9th|10th)[\s._-]+season|"
+    r"[\s._-]+season[\s._-]+(?:one|two|three|four|five|six|seven|eight|nine|ten)|"
+    r"[\s._-]+(?:the[\s._-]+)?complete[\s._-]+series)$",
+    re.IGNORECASE,
+)
+
 VOLUME_SUFFIX_RE = re.compile(
     r"(?:[\s._-]+(?:UHD|4K|2160P|1080P|BD|BLURAY|BLU[\s-]?RAY|DVD|WW|NA|US|UK|EU|AU|JP|"
     r"UPK\d+|DISC[\s._-]?\d+|D\d+|BONUS|EXTRAS|REMUX|HDR\d*|DV|F\d+|CE|SE|DC|EC|EE))+$",
@@ -230,6 +237,7 @@ def _expand_volume_queries(volume_name: str) -> tuple[list[str], Optional[str], 
     stripped = raw
     for _ in range(3):
         nxt = VOLUME_SUFFIX_RE.sub("", stripped).strip(" _-.")
+        nxt = SEASON_WORD_SUFFIX_RE.sub("", nxt).strip(" _-.")
         if not nxt or nxt == stripped:
             break
         stripped = nxt

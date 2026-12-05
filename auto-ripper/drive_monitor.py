@@ -367,6 +367,38 @@ def parse_volume_guess(volume_name: str) -> dict[str, Any]:
             "confidence": "medium",
         }
 
+    # Pattern 3b: "Andor Complete First Season D2", "Show The Complete Second Season Disc 1", "Show Season One D3"
+    _season_word_map = {
+        "first": 1, "one": 1, "1st": 1,
+        "second": 2, "two": 2, "2nd": 2,
+        "third": 3, "three": 3, "3rd": 3,
+        "fourth": 4, "four": 4, "4th": 4,
+        "fifth": 5, "five": 5, "5th": 5,
+        "sixth": 6, "six": 6, "6th": 6,
+        "seventh": 7, "seven": 7, "7th": 7,
+        "eighth": 8, "eight": 8, "8th": 8,
+        "ninth": 9, "nine": 9, "9th": 9,
+        "tenth": 10, "ten": 10, "10th": 10,
+    }
+    m = re.match(
+        r"^(.+?)\s+(?:(?:the\s+)?(?:complete\s+)?(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|1st|2nd|3rd|4th|5th|6th|7th|8th|9th|10th)\s+season|season\s+(one|two|three|four|five|six|seven|eight|nine|ten)|(?:the\s+)?complete\s+series)(?:\s*(?:d(?:isc|isk)?)\s*(\d{1,2}))?\b",
+        normalized,
+        re.IGNORECASE,
+    )
+    if m:
+        word = (m.group(2) or m.group(3) or "").lower()
+        p3b_season = _season_word_map.get(word, 1)
+        p3b_disc = int(m.group(4)) if m.group(4) else disc_num
+        return {
+            "media_type": "tv-season",
+            "title": smart_title(m.group(1)),
+            "season": p3b_season,
+            "disc_num": p3b_disc,
+            "episode_start": 1,
+            "episode_end": None,
+            "confidence": "high",
+        }
+
     # Pattern 4: "Dragon Ball Super Part 10 Disc 1" / "Naruto Set 5 Disc 2"
     m = re.match(
         r"^(.+?)\s+(?:Part|Set|Vol(?:ume)?|Box(?:\s*Set)?)\s*(\d{1,2})(?:\s*(?:D(?:isc|isk)?)\s*(\d{1,2}))?\b",

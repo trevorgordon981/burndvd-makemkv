@@ -12,28 +12,75 @@ from burndvd.config import DISC_RECEIPT_DEFAULT
 from burndvd.models import QueueItem
 
 
-def disc_receipt_seen(path: Path, fingerprint: str) -> bool:
-    """Return True if `fingerprint` already has a `published` receipt in `path`.
+def _recorded_files_deleted_on_mounted_storage(files: object) -> bool:
+    """Return True only when every recorded file is gone AND its storage directory is mounted.
 
-    Fails closed (`RuntimeError`) if the ledger exists but is unreadable or
-    contains malformed JSON.
+    Fails closed (returns False, preserving duplicate-rip protection) when:
+      - `files` is empty or non-list
+      - at least one recorded file still exists on disk
+      - no recorded file's parent library directory exists (e.g. unmounted NAS or synthetic paths)
+    """
+    if not isinstance(files, list):
+        return False
+    paths = [Path(str(f)) for f in files if isinstance(f, str) and f.strip()]
+    if not paths:
+        return False
+    any_parent_mounted = False
+    for fp in paths:
+        try:
+            if fp.exists():
+                return False
+            parent = fp.parent
+            if len(parent.parts) > 1 and parent.is_dir():
+                any_parent_mounted = True
+            elif (
+                parent.name.lower().startswith("season ")
+                and len(parent.parent.parts) > 1
+                and parent.parent.is_dir()
+            ):
+                any_parent_mounted = True
+        except OSError:
+            return False
+    return any_parent_mounted
+
+
+def disc_receipt_seen(path: Path, fingerprint: str) -> bool:
+    """Return True if `fingerprint` already has a live `published` receipt in `path`.
+
+    If all files recorded by a published receipt were deleted while their destination
+    storage directory is mounted, that stale receipt no longer blocks an intentional
+    re-rip (for example after fixing a misclassified movie/TV title). Fails closed
+    when storage is unmounted, and raises `RuntimeError` if the ledger is unreadable
+    or contains malformed JSON.
     """
     if not path.exists():
         return False
     try:
         with path.open(encoding="utf-8") as stream:
-            for line_number, line in enumerate(stream, start=1):
+            fcntl.flock(stream.fileno(), fcntl.LOCK_SH)
+            try:
+                for line_number, line in enumerate(stream, start=1):
+                    if not line.strip():
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        raise RuntimeError(
+                            f"corrupt disc receipt ledger {path}: line {line_number}"
+                        ) from exc
+                    if (
+                        isinstance(row, dict)
+                        and row.get("fingerprint") == fingerprint
+                        and row.get("status") == "published"
+                    ):
+                        if _recorded_files_deleted_on_mounted_storage(row.get("files")):
+                            continue
+                        return True
+            finally:
                 try:
-                    row = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise RuntimeError(
-                        f"corrupt disc receipt ledger {path}: line {line_number}"
-                    ) from exc
-                if (
-                    row.get("fingerprint") == fingerprint
-                    and row.get("status") == "published"
-                ):
-                    return True
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
     except OSError as exc:
         raise RuntimeError(f"cannot read disc receipt ledger: {path}") from exc
     return False
@@ -63,12 +110,27 @@ def append_disc_receipt(
         "files": list(files),
         "ts": time.time(),
     }
-    with path.open("a", encoding="utf-8") as stream:
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
-        stream.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-        fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "a", encoding="utf-8") as stream:
+            fd = -1
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            try:
+                stream.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            finally:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 __all__ = [
