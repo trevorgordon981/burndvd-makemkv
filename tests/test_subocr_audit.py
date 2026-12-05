@@ -74,7 +74,7 @@ class TestSubocrAuditFixes(unittest.TestCase):
                 subocr.write_srt([(1000, 2500, "Hello world")], srt)
             self.assertTrue(srt.exists())
             self.assertIn("Hello world", srt.read_text(encoding="utf-8"))
-            self.assertEqual(m_fsync.call_count, 1)
+            self.assertGreaterEqual(m_fsync.call_count, 2)
             self.assertEqual(m_replace.call_count, 1)
             self.assertEqual(list(Path(td).glob("*.part.*")), [])
 
@@ -95,7 +95,7 @@ class TestSubocrAuditFixes(unittest.TestCase):
             srt = Path(td) / "ep.en.srt"
             track = subocr.TrackInfo(index=2, codec="hdmv_pgs_subtitle", lang="eng", title="")
 
-            def fake_extract(cmd, capture_output=True, text=True):
+            def fake_extract(cmd, capture_output=True, text=True, **kw):
                 sup_arg = cmd[-1].split(":", 1)[1]
                 Path(sup_arg).write_bytes(b"PGdummy")
                 return SimpleNamespace(returncode=0, stderr="", stdout="")

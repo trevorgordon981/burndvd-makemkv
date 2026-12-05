@@ -348,11 +348,15 @@ def _measure_sub_candidates(cands: list[TrackInfo], mkv: Path) -> list[TrackInfo
             for t in need_measure:
                 if t.codec == "dvd_subtitle":
                     out_path = Path(td) / f"t{t.index}.idx"
-                    r = subprocess.run(
-                        ["mkvextract", "tracks", str(mkv), f"{t.index}:{out_path}"],
-                        capture_output=True,
-                        text=True,
-                    )
+                    try:
+                        r = subprocess.run(
+                            ["mkvextract", "tracks", str(mkv), f"{t.index}:{out_path}"],
+                            capture_output=True,
+                            text=True,
+                            timeout=600,
+                        )
+                    except subprocess.TimeoutExpired:
+                        continue
                     sub_path = out_path.with_suffix(".sub")
                     if r.returncode != 0 or (not sub_path.exists() and not out_path.exists()):
                         continue
@@ -364,11 +368,15 @@ def _measure_sub_candidates(cands: list[TrackInfo], mkv: Path) -> list[TrackInfo
                     measured_ok.add(t.index)
                 else:
                     sup = Path(td) / f"t{t.index}.sup"
-                    r = subprocess.run(
-                        ["mkvextract", "tracks", str(mkv), f"{t.index}:{sup}"],
-                        capture_output=True,
-                        text=True,
-                    )
+                    try:
+                        r = subprocess.run(
+                            ["mkvextract", "tracks", str(mkv), f"{t.index}:{sup}"],
+                            capture_output=True,
+                            text=True,
+                            timeout=600,
+                        )
+                    except subprocess.TimeoutExpired:
+                        continue
                     if r.returncode != 0 or not sup.exists():
                         continue
                     t.size_bytes = sup.stat().st_size
@@ -453,9 +461,16 @@ def pick_sub_track(
 
 def _mkvmerge_track_positions(mkv: Path) -> dict[int, int]:
     try:
-        out = subprocess.check_output(["mkvmerge", "-J", str(mkv)], text=True)
+        out = subprocess.check_output(
+            ["mkvmerge", "-J", str(mkv)], text=True, timeout=120
+        )
         j = json.loads(out)
-    except (FileNotFoundError, subprocess.CalledProcessError, json.JSONDecodeError):
+    except (
+        FileNotFoundError,
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+        json.JSONDecodeError,
+    ):
         return {}
     pos_for: dict[int, int] = {}
     for i, t in enumerate(j.get("tracks", []), start=1):
@@ -501,7 +516,11 @@ def set_track_defaults(
     if dry_run:
         print(f"  would run: {' '.join(cmd)}")
         return True
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        print(f"{C.YLW}  mkvpropedit timed out after 300s{C.R}", file=sys.stderr)
+        return False
     if r.returncode != 0:
         err_msg = (r.stderr or r.stdout).strip()[:200]
         print(f"{C.YLW}  mkvpropedit failed: {err_msg}{C.R}", file=sys.stderr)

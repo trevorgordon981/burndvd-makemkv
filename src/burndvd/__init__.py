@@ -26,7 +26,7 @@ from burndvd.probe import (
     probe_disc,
     titles_from_info,
 )
-from burndvd.receipts import append_disc_receipt, disc_receipt_seen
+from burndvd.receipts import append_disc_receipt, disc_receipt_seen, disc_receipt_surviving_files
 from burndvd.ripper import rip_disc, rip_double_feature, verify
 from burndvd.selection import (
     episode_bonus_split,
@@ -57,6 +57,7 @@ __all__ = [
     "disc_label",
     "disc_present",
     "disc_receipt_seen",
+    "disc_receipt_surviving_files",
     "discover_bdmv_playlists",
     "eject",
     "episode_bonus_split",

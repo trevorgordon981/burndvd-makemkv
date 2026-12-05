@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import queue
 import re
 import subprocess
@@ -24,14 +25,18 @@ from burndvd.config import (
     fmt_dur,
 )
 from burndvd.drive import (
+    DiscVolumeMismatchError,
     DriveSlotConflictError,
     _disc_selector_index,
     _drive_idx_from_args,
+    _explicit_drive_target,
     _optical_mounts,
+    _resolve_drive_target,
     append_log,
     disc_present,
     disc_slot_lock,
     invalidate_resolved_device_cache,
+    optical_mount_point,
     resolve_makemkv_device,
     unmount_blocking_volume,
 )
@@ -223,10 +228,41 @@ def titles_from_info(info: dict) -> list[TitleInfo]:
     return result
 
 
+def _resolve_unmount_target(args) -> tuple[int | None, str | None]:
+    """Return exact `(drutil_drive, device_node)` for unmount, resolving live by serial if needed."""
+    exp_drive, exp_node = _explicit_drive_target(args)
+    if exp_node is None and not isinstance(args, str):
+        has_serial = bool(
+            getattr(args, "drive_serial", None)
+            or getattr(args, "usb_serial", None)
+            or getattr(args, "_resolved_drive_serial", None)
+            or os.environ.get("BURNDVD_DRIVE_SERIAL", "").strip()
+            or os.environ.get("BURNDVD_USB_SERIAL", "").strip()
+        )
+        if has_serial:
+            try:
+                res_drive, res_node, _ = _resolve_drive_target(args, probe=True)
+                if res_node:
+                    exp_node = res_node
+                if exp_drive is None and res_drive is not None:
+                    exp_drive = res_drive
+            except Exception:
+                pass
+    return exp_drive, exp_node
+
+
 def probe_disc(args, *, force_refresh: bool = False) -> dict | None:
     """Run `makemkvcon -r --minlength=... info` with stall watchdog and unmount recovery."""
+    exp_drive, exp_node = _resolve_unmount_target(args)
     target_drive_idx = _drive_idx_from_args(args)
     want_drv_idx = target_drive_idx if target_drive_idx is not None else 0
+
+    def _unmount_target(rdisk_path: str | None) -> bool:
+        if exp_node is not None or exp_drive is not None:
+            return unmount_blocking_volume(
+                rdisk_path, drutil_drive=exp_drive, device_node=exp_node
+            )
+        return unmount_blocking_volume(rdisk_path, drive_idx=target_drive_idx)
 
     def _exec_probe(resolved_device: str):
         resolved_disc_idx = _disc_selector_index(resolved_device)
@@ -251,7 +287,7 @@ def probe_disc(args, *, force_refresh: bool = False) -> dict | None:
                 bufsize=1,
             )
         except OSError:
-            return None, None, None, None, [], resolved_device
+            return None, None, None, None, [], resolved_device, False
 
         q: queue.Queue = queue.Queue()
         threading.Thread(target=_reader, args=(proc.stdout, q), daemon=True).start()
@@ -260,8 +296,10 @@ def probe_disc(args, *, force_refresh: bool = False) -> dict | None:
         last_line_t = time.time()
         start = time.time()
         last_status_t = 0.0
+        last_remount_check_t = 0.0
         titles_added = 0
         killed = False
+        remount_killed = False
         kill_reason = ""
         stall_s = PROBE_STALL_S
         hard_s = PROBE_HARD_S
@@ -278,6 +316,22 @@ def probe_disc(args, *, force_refresh: bool = False) -> dict | None:
                 killed = True
                 kill_reason = f"killed on stall ({int(now - last_line_t)}s without output)"
                 break
+            if (
+                titles_added == 0
+                and exp_node
+                and (now - start) >= 25
+                and (now - last_remount_check_t) >= 5
+            ):
+                last_remount_check_t = now
+                if optical_mount_point(exp_node) is not None:
+                    proc.kill()
+                    killed = True
+                    remount_killed = True
+                    kill_reason = (
+                        f"killed on DiskArbitration remount ({int(now - start)}s, "
+                        f"{exp_node} mounted with 0 titles)"
+                    )
+                    break
             if now - last_status_t >= 10:
                 tag = " (slow-mode VOB scan)" if slow_mode else ""
                 print(
@@ -336,9 +390,9 @@ def probe_disc(args, *, force_refresh: bool = False) -> dict | None:
                 args,
                 f"PROBE_DIAG  {resolved_device}  {kill_reason}{detail}",
             )
-            return None, None, None, None, lines, resolved_device
+            return None, None, None, None, lines, resolved_device, remount_killed
         if proc.returncode not in (0, None) and not lines:
-            return None, None, None, None, lines, resolved_device
+            return None, None, None, None, lines, resolved_device, remount_killed
 
         cinfo, titles, msgs, rdisk = {}, {}, [], None
         msg_codes: set[int] = set()
@@ -367,7 +421,7 @@ def probe_disc(args, *, force_refresh: bool = False) -> dict | None:
                     titles.setdefault(tid, {})[code] = f[3]
                 except ValueError:
                     pass
-        return (cinfo, titles, msgs), msg_codes, rdisk, proc, lines, resolved_device
+        return (cinfo, titles, msgs), msg_codes, rdisk, proc, lines, resolved_device, remount_killed
 
     try:
         resolved_device = (
@@ -375,6 +429,11 @@ def probe_disc(args, *, force_refresh: bool = False) -> dict | None:
             if force_refresh
             else resolve_makemkv_device(args)
         )
+    except DiscVolumeMismatchError as exc:
+        invalidate_resolved_device_cache()
+        print(f"  {C.RED}probe aborted: {exc}{C.R}", flush=True)
+        append_log(args, f"DISC_INTENT_MISMATCH {getattr(args, 'expected_volume', '')} :: {exc}")
+        raise
     except DriveSlotConflictError as exc:
         invalidate_resolved_device_cache()
         print(f"  {C.RED}probe refused: {exc}{C.R}", flush=True)
@@ -382,62 +441,75 @@ def probe_disc(args, *, force_refresh: bool = False) -> dict | None:
         return None
 
     try:
+        need_retry = False
         with disc_slot_lock(resolved_device, target=args):
             if _optical_mounts():
-                unmount_blocking_volume(None, drive_idx=target_drive_idx)
-            result, codes, rdisk, _, raw_lines, resolved_device = _exec_probe(
-                resolved_device
+                _unmount_target(None)
+            result, codes, rdisk, _, raw_lines, resolved_device, remount_killed = (
+                _exec_probe(resolved_device)
             )
-            if (result is None or not result[1]) and _optical_mounts():
-                if unmount_blocking_volume(rdisk, drive_idx=target_drive_idx):
-                    invalidate_resolved_device_cache()
-                    try:
-                        retry_device = resolve_makemkv_device(args, force_refresh=True)
-                    except DriveSlotConflictError as exc:
-                        invalidate_resolved_device_cache()
-                        print(f"  {C.RED}probe refused: {exc}{C.R}", flush=True)
-                        append_log(args, f"PROBE_REFUSED  {exc}")
-                        return None
-                    with disc_slot_lock(retry_device, target=args):
-                        if _optical_mounts():
-                            unmount_blocking_volume(None, drive_idx=target_drive_idx)
-                        result, codes, rdisk, _, raw_lines, resolved_device = (
-                            _exec_probe(retry_device)
-                        )
-            if result is None:
-                invalidate_resolved_device_cache()
-                return None
-            cinfo, titles, msgs = result
-            if titles:
-                if (
-                    not isinstance(args, str)
-                    and hasattr(args, "device")
-                    and str(resolved_device) != str(getattr(args, "device", ""))
-                ):
-                    args.device = resolved_device
-                return {"cinfo": cinfo, "titles": titles, "msgs": msgs}
+            if remount_killed:
+                _unmount_target(rdisk)
+                need_retry = True
+            elif (result is None or not result[1]) and _optical_mounts():
+                if _unmount_target(rdisk):
+                    need_retry = True
+
+        if need_retry:
             invalidate_resolved_device_cache()
-            if msgs_indicate_aacs_lock(msgs):
-                return {"error": "AACS_LOCKED", "msgs": msgs}
-            diag_codes = (codes or set()) & {3042, 2003, 5010}
-            has_diag_text = any(_PROBE_DIAG_TEXT_RE.search(m) for m in msgs)
-            if diag_codes or has_diag_text:
-                diag = _format_probe_diagnostics(raw_lines)
-                if diag:
-                    print(
-                        f"  {C.YLW}probe diagnostic ({resolved_device}): {diag}{C.R}",
-                        flush=True,
-                    )
-                    append_log(args, f"PROBE_DIAG  {resolved_device}  {diag}")
-            if diag_codes:
-                if target_drive_idx is not None and not disc_present(args):
-                    return None
-                return {
-                    "error": "PHYSICAL_DISC_TROUBLE",
-                    "codes": sorted(diag_codes),
-                    "msgs": msgs,
-                }
+            try:
+                retry_device = resolve_makemkv_device(args, force_refresh=True)
+            except DiscVolumeMismatchError as exc:
+                invalidate_resolved_device_cache()
+                print(f"  {C.RED}probe aborted: {exc}{C.R}", flush=True)
+                append_log(args, f"DISC_INTENT_MISMATCH {getattr(args, 'expected_volume', '')} :: {exc}")
+                raise
+            except DriveSlotConflictError as exc:
+                invalidate_resolved_device_cache()
+                print(f"  {C.RED}probe refused: {exc}{C.R}", flush=True)
+                append_log(args, f"PROBE_REFUSED  {exc}")
+                return None
+            with disc_slot_lock(retry_device, target=args):
+                if _optical_mounts():
+                    _unmount_target(None)
+                result, codes, rdisk, _, raw_lines, resolved_device, _ = _exec_probe(
+                    retry_device
+                )
+
+        if result is None:
+            invalidate_resolved_device_cache()
             return None
+        cinfo, titles, msgs = result
+        if titles:
+            if (
+                not isinstance(args, str)
+                and hasattr(args, "device")
+                and str(resolved_device) != str(getattr(args, "device", ""))
+            ):
+                args.device = resolved_device
+            return {"cinfo": cinfo, "titles": titles, "msgs": msgs}
+        invalidate_resolved_device_cache()
+        if msgs_indicate_aacs_lock(msgs):
+            return {"error": "AACS_LOCKED", "msgs": msgs}
+        diag_codes = (codes or set()) & {3042, 2003, 5010}
+        has_diag_text = any(_PROBE_DIAG_TEXT_RE.search(m) for m in msgs)
+        if diag_codes or has_diag_text:
+            diag = _format_probe_diagnostics(raw_lines)
+            if diag:
+                print(
+                    f"  {C.YLW}probe diagnostic ({resolved_device}): {diag}{C.R}",
+                    flush=True,
+                )
+                append_log(args, f"PROBE_DIAG  {resolved_device}  {diag}")
+        if diag_codes:
+            if target_drive_idx is not None and not disc_present(args):
+                return None
+            return {
+                "error": "PHYSICAL_DISC_TROUBLE",
+                "codes": sorted(diag_codes),
+                "msgs": msgs,
+            }
+        return None
     except DriveSlotConflictError as exc:
         invalidate_resolved_device_cache()
         print(f"  {C.RED}probe refused: {exc}{C.R}", flush=True)

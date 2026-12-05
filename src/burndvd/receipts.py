@@ -44,17 +44,33 @@ def _recorded_files_deleted_on_mounted_storage(files: object) -> bool:
     return any_parent_mounted
 
 
-def disc_receipt_seen(path: Path, fingerprint: str) -> bool:
-    """Return True if `fingerprint` already has a live `published` receipt in `path`.
+def _surviving_or_recorded_files(files: object) -> list[str]:
+    if not isinstance(files, list):
+        return []
+    recorded = [str(f).strip() for f in files if isinstance(f, str) and f.strip()]
+    if not recorded:
+        return []
+    surviving: list[str] = []
+    for raw in recorded:
+        try:
+            if Path(raw).exists():
+                surviving.append(raw)
+        except OSError:
+            surviving.append(raw)
+    return surviving if surviving else recorded
+
+
+def disc_receipt_surviving_files(path: Path, fingerprint: str) -> tuple[bool, list[str]]:
+    """Return `(is_seen, surviving_or_recorded_files)` for a live `published` receipt.
 
     If all files recorded by a published receipt were deleted while their destination
     storage directory is mounted, that stale receipt no longer blocks an intentional
-    re-rip (for example after fixing a misclassified movie/TV title). Fails closed
-    when storage is unmounted, and raises `RuntimeError` if the ledger is unreadable
-    or contains malformed JSON.
+    re-rip. When a live receipt blocks re-rip, returns `(True, files)` where `files`
+    lists the surviving file path(s) on disk (or all recorded paths if storage is
+    unmounted). Raises `RuntimeError` if the ledger is unreadable or malformed.
     """
     if not path.exists():
-        return False
+        return False, []
     try:
         with path.open(encoding="utf-8") as stream:
             fcntl.flock(stream.fileno(), fcntl.LOCK_SH)
@@ -75,7 +91,7 @@ def disc_receipt_seen(path: Path, fingerprint: str) -> bool:
                     ):
                         if _recorded_files_deleted_on_mounted_storage(row.get("files")):
                             continue
-                        return True
+                        return True, _surviving_or_recorded_files(row.get("files"))
             finally:
                 try:
                     fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
@@ -83,7 +99,13 @@ def disc_receipt_seen(path: Path, fingerprint: str) -> bool:
                     pass
     except OSError as exc:
         raise RuntimeError(f"cannot read disc receipt ledger: {path}") from exc
-    return False
+    return False, []
+
+
+def disc_receipt_seen(path: Path, fingerprint: str) -> bool:
+    """Return True if `fingerprint` already has a live `published` receipt in `path`."""
+    seen, _ = disc_receipt_surviving_files(path, fingerprint)
+    return seen
 
 
 def append_disc_receipt(
@@ -136,5 +158,6 @@ def append_disc_receipt(
 __all__ = [
     "DISC_RECEIPT_DEFAULT",
     "disc_receipt_seen",
+    "disc_receipt_surviving_files",
     "append_disc_receipt",
 ]

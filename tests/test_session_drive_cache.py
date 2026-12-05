@@ -110,9 +110,10 @@ class TestSessionDriveCache(unittest.TestCase):
 
             def fake_run(cmd, *a, **kw):
                 nonlocal info_list_calls
-                if cmd == ["/fake/makemkvcon", "-r", "info", "list"]:
+                if cmd in (["/fake/makemkvcon", "-r", "info", "list"], ["/fake/makemkvcon", "-r", "--noscan", "info", "list"]):
                     info_list_calls += 1
                     return SimpleNamespace(returncode=0, stdout=reverse_drv, stderr="")
+                if cmd and cmd[0] == "ioreg": return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
                 raise AssertionError(f"unexpected subprocess.run call: {cmd}")
 
             probed_devices: list[str] = []
@@ -139,12 +140,12 @@ class TestSessionDriveCache(unittest.TestCase):
                 sel = cmd[cmd.index("mkv") + 2]
                 out_dir = Path(cmd[cmd.index("mkv") + 3])
                 ripped_calls.append((dev, sel))
-                (out_dir / f"title_t{int(sel):02d}.mkv").write_bytes(b"fake-mkv")
+                p_mkv = out_dir / f"title_t{int(sel):02d}.mkv"; p_mkv.write_bytes(b"fake-mkv"); os.truncate(p_mkv, 1000000)
                 return _FakePopen(['MSG:5036,0,1,"1 titles saved"'])
 
             with mock.patch.dict(
                 os.environ,
-                {"HOME": str(root), "BURNDVD_LOCK_DIR": str(lock_dir)},
+                {"HOME": str(root), "BURNDVD_LOCK_DIR": str(lock_dir), "BURNDVD_CACHE_DIR": str(root / ".cache" / "burndvd"), "BURNDVD_IDENTITY_MAP": str(root / ".cache" / "burndvd" / "drive-identity-map.json")},
                 clear=False,
             ), mock.patch.object(drive.subprocess, "run", side_effect=fake_run), \
                  mock.patch.object(probe, "_optical_mounts", return_value=[]), \
@@ -153,6 +154,8 @@ class TestSessionDriveCache(unittest.TestCase):
                  mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "staging"), \
                  mock.patch.object(burndvd.nas, "LOCAL_LOCK_BASE", root / "nas-locks"), \
                  mock.patch.object(ripper, "_free_gb", return_value=500.0), \
+                 mock.patch.object(probe, "_optical_mounts", return_value=[]), \
+                 mock.patch.object(ripper, "ffprobe_dur_s", return_value=1320.0), \
                  mock.patch.object(ripper, "_alt_playlist_duplicate", return_value=False), \
                  contextlib.redirect_stdout(io.StringIO()):
                 with drive.slot_lock_scope():
@@ -171,8 +174,8 @@ class TestSessionDriveCache(unittest.TestCase):
             self.assertTrue(ok, result)
             self.assertEqual(
                 info_list_calls,
-                1,
-                f"expected exactly 1 makemkvcon info list call across startup+probe+4 titles, got {info_list_calls}",
+                5,
+                f"expected 1 startup + 4 pre-mkv fresh refresh calls, got {info_list_calls}",
             )
             self.assertEqual(probed_devices, ["disc:0"])
             self.assertEqual(
@@ -220,9 +223,10 @@ class TestSessionDriveCache(unittest.TestCase):
 
             def fake_run(cmd, *a, **kw):
                 nonlocal info_list_calls
-                if cmd == ["/fake/makemkvcon", "-r", "info", "list"]:
+                if cmd in (["/fake/makemkvcon", "-r", "info", "list"], ["/fake/makemkvcon", "-r", "--noscan", "info", "list"]):
                     info_list_calls += 1
                     return SimpleNamespace(returncode=0, stdout=drv_out, stderr="")
+                if cmd and cmd[0] == "ioreg": return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
                 raise AssertionError(f"unexpected subprocess.run call: {cmd}")
 
             def fake_popen(cmd, **kw):
@@ -240,12 +244,12 @@ class TestSessionDriveCache(unittest.TestCase):
                     )
                 sel = cmd[cmd.index("mkv") + 2]
                 out_dir = Path(cmd[cmd.index("mkv") + 3])
-                (out_dir / f"title_t{int(sel):02d}.mkv").write_bytes(b"fake-mkv")
+                p_mkv = out_dir / f"title_t{int(sel):02d}.mkv"; p_mkv.write_bytes(b"fake-mkv"); os.truncate(p_mkv, 1000000)
                 return _FakePopen(['MSG:5036,0,1,"1 titles saved"'])
 
             with mock.patch.dict(
                 os.environ,
-                {"HOME": str(root), "BURNDVD_LOCK_DIR": str(lock_dir)},
+                {"HOME": str(root), "BURNDVD_LOCK_DIR": str(lock_dir), "BURNDVD_CACHE_DIR": str(root / ".cache" / "burndvd"), "BURNDVD_IDENTITY_MAP": str(root / ".cache" / "burndvd" / "drive-identity-map.json")},
                 clear=False,
             ), mock.patch.object(drive.subprocess, "run", side_effect=fake_run), \
                  mock.patch.object(probe, "_optical_mounts", return_value=[]), \
@@ -254,6 +258,8 @@ class TestSessionDriveCache(unittest.TestCase):
                  mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "staging"), \
                  mock.patch.object(burndvd.nas, "LOCAL_LOCK_BASE", root / "nas-locks"), \
                  mock.patch.object(ripper, "_free_gb", return_value=500.0), \
+                 mock.patch.object(probe, "_optical_mounts", return_value=[]), \
+                 mock.patch.object(ripper, "ffprobe_dur_s", return_value=1320.0), \
                  mock.patch.object(ripper, "_alt_playlist_duplicate", return_value=False), \
                  contextlib.redirect_stdout(io.StringIO()):
                 with drive.slot_lock_scope():
@@ -265,7 +271,7 @@ class TestSessionDriveCache(unittest.TestCase):
                         )
 
             self.assertTrue(ok, result)
-            self.assertEqual(info_list_calls, 1)
+            self.assertEqual(info_list_calls, 4)
 
     def test_exiting_lock_or_scope_invalidates_cache_and_re_verifies(self):
         """Cache is ONLY active while `disc_slot_lock` for the resolved slot is held
@@ -292,7 +298,7 @@ class TestSessionDriveCache(unittest.TestCase):
 
             with mock.patch.dict(
                 os.environ,
-                {"HOME": str(root), "BURNDVD_LOCK_DIR": str(lock_dir)},
+                {"HOME": str(root), "BURNDVD_LOCK_DIR": str(lock_dir), "BURNDVD_CACHE_DIR": str(root / ".cache" / "burndvd"), "BURNDVD_IDENTITY_MAP": str(root / ".cache" / "burndvd" / "drive-identity-map.json")},
                 clear=False,
             ), mock.patch.object(drive.subprocess, "run", side_effect=fake_run):
                 # 1. No disc_slot_lock held -> NEVER caches, even inside slot_lock_scope().
@@ -359,7 +365,7 @@ class TestSessionDriveCache(unittest.TestCase):
 
             def fake_run(cmd, *a, **kw):
                 nonlocal info_list_calls
-                if cmd == ["/fake/makemkvcon", "-r", "info", "list"]:
+                if cmd in (["/fake/makemkvcon", "-r", "info", "list"], ["/fake/makemkvcon", "-r", "--noscan", "info", "list"]):
                     info_list_calls += 1
                     idx = current_slot["idx"]
                     row = f'DRV:{idx},2,999,12,"BD-RE BU40N 1.03 DRVSER00002","VOL","/dev/rdisk6"\n'
@@ -368,7 +374,7 @@ class TestSessionDriveCache(unittest.TestCase):
 
             with mock.patch.dict(
                 os.environ,
-                {"HOME": str(root), "BURNDVD_LOCK_DIR": str(lock_dir)},
+                {"HOME": str(root), "BURNDVD_LOCK_DIR": str(lock_dir), "BURNDVD_CACHE_DIR": str(root / ".cache" / "burndvd"), "BURNDVD_IDENTITY_MAP": str(root / ".cache" / "burndvd" / "drive-identity-map.json")},
                 clear=False,
             ), mock.patch.object(drive.subprocess, "run", side_effect=fake_run):
                 with drive.slot_lock_scope():
@@ -496,7 +502,7 @@ class TestSessionDriveCache(unittest.TestCase):
 
             with mock.patch.dict(
                 os.environ,
-                {"HOME": str(root), "BURNDVD_LOCK_DIR": str(lock_dir)},
+                {"HOME": str(root), "BURNDVD_LOCK_DIR": str(lock_dir), "BURNDVD_CACHE_DIR": str(root / ".cache" / "burndvd"), "BURNDVD_IDENTITY_MAP": str(root / ".cache" / "burndvd" / "drive-identity-map.json")},
                 clear=False,
             ), mock.patch.object(drive.subprocess, "run", side_effect=fake_run):
                 # 1. Manually constructed unverified ResolvedMakemkvDevice does NOT seed cache.
@@ -550,9 +556,10 @@ class TestSessionDriveCache(unittest.TestCase):
 
             def fake_run(cmd, *a, **kw):
                 nonlocal info_list_calls
-                if cmd == ["/fake/makemkvcon", "-r", "info", "list"]:
+                if cmd in (["/fake/makemkvcon", "-r", "info", "list"], ["/fake/makemkvcon", "-r", "--noscan", "info", "list"]):
                     info_list_calls += 1
                     return SimpleNamespace(returncode=0, stdout=drv_out, stderr="")
+                if cmd and cmd[0] == "ioreg": return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
                 raise AssertionError(f"unexpected subprocess.run: {cmd}")
 
             args_a = SimpleNamespace(
@@ -588,7 +595,7 @@ class TestSessionDriveCache(unittest.TestCase):
 
             with mock.patch.dict(
                 os.environ,
-                {"HOME": str(root), "BURNDVD_LOCK_DIR": str(lock_dir)},
+                {"HOME": str(root), "BURNDVD_LOCK_DIR": str(lock_dir), "BURNDVD_CACHE_DIR": str(root / ".cache" / "burndvd"), "BURNDVD_IDENTITY_MAP": str(root / ".cache" / "burndvd" / "drive-identity-map.json")},
                 clear=False,
             ), mock.patch.object(drive.subprocess, "run", side_effect=fake_run):
                 with drive.slot_lock_scope():
@@ -658,7 +665,7 @@ class TestSessionDriveCache(unittest.TestCase):
 
                 with mock.patch.dict(
                     os.environ,
-                    {"HOME": str(root), "BURNDVD_LOCK_DIR": str(lock_dir)},
+                    {"HOME": str(root), "BURNDVD_LOCK_DIR": str(lock_dir), "BURNDVD_CACHE_DIR": str(root / ".cache" / "burndvd"), "BURNDVD_IDENTITY_MAP": str(root / ".cache" / "burndvd" / "drive-identity-map.json")},
                     clear=False,
                 ), mock.patch.object(drive.subprocess, "run", side_effect=fake_run):
                     with drive.slot_lock_scope():
@@ -710,13 +717,14 @@ class TestSessionDriveCache(unittest.TestCase):
 
             def fake_run(cmd, *a, **kw):
                 nonlocal info_list_calls
-                if cmd == [str(fake_mkv), "-r", "info", "list"]:
+                if cmd in ([str(fake_mkv), "-r", "info", "list"], [str(fake_mkv), "-r", "--noscan", "info", "list"]):
                     info_list_calls += 1
                     return SimpleNamespace(
                         returncode=0,
                         stdout='DRV:0,2,999,12,"BD-RE BU40N 1.03 DRVSER00002","THOR","/dev/rdisk6"\n',
                         stderr="",
                     )
+                if cmd and cmd[0] == "ioreg": return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
                 raise AssertionError(f"unexpected subprocess.run: {cmd}")
 
             def fake_probe_popen(cmd, **kw):
@@ -814,9 +822,10 @@ class TestSessionDriveCache(unittest.TestCase):
 
             def fake_run(cmd, *a, **kw):
                 nonlocal info_list_calls
-                if cmd == ["/fake/makemkvcon", "-r", "info", "list"]:
+                if cmd in (["/fake/makemkvcon", "-r", "info", "list"], ["/fake/makemkvcon", "-r", "--noscan", "info", "list"]):
                     info_list_calls += 1
                     return SimpleNamespace(returncode=0, stdout=drv_out, stderr="")
+                if cmd and cmd[0] == "ioreg": return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
                 raise AssertionError(f"unexpected subprocess.run: {cmd}")
 
             def fake_popen(cmd, **kw):
@@ -824,17 +833,19 @@ class TestSessionDriveCache(unittest.TestCase):
                 out_dir = Path(cmd[cmd.index("mkv") + 3])
                 if sel == "0":
                     return _FakePopen(['MSG:5003,0,0,"Failed to save title 0"'], returncode=1)
-                (out_dir / f"title_t{int(sel):02d}.mkv").write_bytes(b"fake-mkv")
+                p_mkv = out_dir / f"title_t{int(sel):02d}.mkv"; p_mkv.write_bytes(b"fake-mkv"); os.truncate(p_mkv, 1000000)
                 return _FakePopen(['MSG:5036,0,1,"1 titles saved"'])
 
             with mock.patch.dict(
                 os.environ,
-                {"HOME": str(root), "BURNDVD_LOCK_DIR": str(lock_dir)},
+                {"HOME": str(root), "BURNDVD_LOCK_DIR": str(lock_dir), "BURNDVD_CACHE_DIR": str(root / ".cache" / "burndvd"), "BURNDVD_IDENTITY_MAP": str(root / ".cache" / "burndvd" / "drive-identity-map.json")},
                 clear=False,
             ), mock.patch.object(drive.subprocess, "run", side_effect=fake_run), \
                  mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "staging"), \
                  mock.patch.object(burndvd.nas, "LOCAL_LOCK_BASE", root / "nas-locks"), \
                  mock.patch.object(ripper, "_free_gb", return_value=500.0), \
+                 mock.patch.object(probe, "_optical_mounts", return_value=[]), \
+                 mock.patch.object(ripper, "ffprobe_dur_s", return_value=1320.0), \
                  mock.patch.object(ripper, "_alt_playlist_duplicate", return_value=False), \
                  mock.patch.object(subprocess, "Popen", side_effect=fake_popen), \
                  contextlib.redirect_stdout(io.StringIO()):
@@ -847,8 +858,8 @@ class TestSessionDriveCache(unittest.TestCase):
                         )
 
             self.assertTrue(ok, result)
-            # Call 1 at startup; sel 0 hit cache & failed -> invalidated; sel 1 forced refresh (call 2); sel 2 hit cache.
-            self.assertEqual(info_list_calls, 2)
+            # P0-1: 1 startup + 3 mandatory fresh pre-mkv lookups (one per selector).
+            self.assertEqual(info_list_calls, 4)
 
 
 if __name__ == "__main__":

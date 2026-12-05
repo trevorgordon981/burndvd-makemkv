@@ -438,13 +438,19 @@ class AuditFixesTests(unittest.TestCase):
 
             def fake_popen(cmd, **kw):
                 staging_dir = Path(cmd[-1])
-                (staging_dir / "title_t00.mkv").write_bytes(b"episode-bytes")
-                (staging_dir / "title_t01.mkv").write_bytes(b"new-disc2-extra")
+                p0 = staging_dir / "title_t00.mkv"
+                p1 = staging_dir / "title_t01.mkv"
+                p0.write_bytes(b"episode-bytes")
+                os.truncate(p0, 1000)
+                p1.write_bytes(b"new-disc2-extra")
+                os.truncate(p1, 500)
                 return FakePopen(['MSG:5036,0,1,"Copy complete. 2 titles saved."'])
 
             with mock.patch.object(ripqueue, "LOCAL_STAGING_BASE", root / "staging"), \
                  mock.patch.object(ripqueue, "LOCAL_LOCK_BASE", root / "locks"), \
                  mock.patch.object(ripqueue, "_free_gb", return_value=500.0), \
+                 mock.patch.object(ripqueue._probe, "_optical_mounts", return_value=[]), \
+                 mock.patch.object(ripqueue, "ffprobe_dur_s", side_effect=lambda p: 1440.0 if "t00" in p else 300.0), \
                  mock.patch.object(ripqueue.subprocess, "Popen", side_effect=fake_popen):
                 ok, res = ripqueue.rip(args, item, info, [0], season, {}, 1)
             self.assertTrue(ok, res)
@@ -501,7 +507,9 @@ class AuditFixesTests(unittest.TestCase):
                     clock[0] += 500.0
                 staging_dir = Path(cmd[-1])
                 tid = int(cmd[-2])
-                (staging_dir / f"title_t{tid:02d}.mkv").write_bytes(b"ep")
+                p_mkv = staging_dir / f"title_t{tid:02d}.mkv"
+                p_mkv.write_bytes(b"ep")
+                os.truncate(p_mkv, int(info["titles"][tid][11]))
                 return FakePopen(
                     [
                         'PRGT:0,0,"Saving"',
@@ -513,6 +521,8 @@ class AuditFixesTests(unittest.TestCase):
             with mock.patch.object(ripqueue, "LOCAL_STAGING_BASE", root / "staging"), \
                  mock.patch.object(ripqueue, "LOCAL_LOCK_BASE", root / "locks"), \
                  mock.patch.object(ripqueue, "_free_gb", return_value=500.0), \
+                 mock.patch.object(ripqueue._probe, "_optical_mounts", return_value=[]), \
+                 mock.patch.object(ripqueue, "ffprobe_dur_s", return_value=1440.0), \
                  mock.patch.object(ripqueue, "_alt_playlist_duplicate", return_value=False), \
                  mock.patch.object(ripqueue.time, "time", side_effect=fake_time), \
                  mock.patch.object(ripqueue, "_draw_progress", side_effect=fake_draw), \

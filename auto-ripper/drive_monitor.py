@@ -323,17 +323,39 @@ def parse_volume_guess(volume_name: str) -> dict[str, Any]:
     # Pattern 2: "Naruto Shippuden 187 192" or "Naruto Shippuden 173 - 179"
     # Guard against movies with a 4-digit year like "Blade Runner 2049" by requiring two numbers where
     # second > first and delta <= 60 (typical disc episode range) and neither looks like a lone year.
+    # Also guard against movie decimal sequels like "JACKASS_2_5" / "Jackass 3.5" (single-digit 1..4
+    # followed by 5 with no explicit range dash/to, no "ep" keyword, and no season prefix).
     m = re.match(
-        r"^(.+?)\s+(?:ep(?:isodes?)?\s*)?(\d{1,4})\s*(?:[-–—to]+\s*|\s+)(\d{1,4})(?:\s*(?:bd|dvd|disc\s*\d+)?)?$",
+        r"^(.+?)\s+(ep(?:isodes?)?\s*)?(\d{1,4})\s*([-–—to]+|\s+)\s*(\d{1,4})(?:\s*(?:uhd|4k|bd|dvd|disc\s*\d+)?)?$",
         normalized,
         re.IGNORECASE,
     )
     if m:
-        start_n = int(m.group(2))
-        end_n = int(m.group(3))
-        if 1 <= start_n < end_n and (end_n - start_n) <= 60 and not (1920 <= start_n <= 2035 and 1920 <= end_n <= 2035):
+        title_part = m.group(1).strip()
+        ep_kw = bool(m.group(2))
+        start_str = m.group(3)
+        sep_str = m.group(4) or ""
+        end_str = m.group(5)
+        start_n = int(start_str)
+        end_n = int(end_str)
+        has_range_sep = bool(re.search(r"[-–—]|\bto\b", sep_str, re.IGNORECASE))
+        has_season_tail = bool(re.search(r"\b(?:S|Season\s*)(\d{1,2})\s*$", title_part, re.IGNORECASE))
+        is_decimal_sequel = (
+            (not ep_kw)
+            and (not has_range_sep)
+            and (not has_season_tail)
+            and len(start_str) == 1
+            and len(end_str) == 1
+            and start_str in {"1", "2", "3", "4"}
+            and end_str == "5"
+        )
+        if (
+            not is_decimal_sequel
+            and 1 <= start_n < end_n
+            and (end_n - start_n) <= 60
+            and not (1920 <= start_n <= 2035 and 1920 <= end_n <= 2035)
+        ):
             # Check if title already ends with S02 / Season 2
-            title_part = m.group(1).strip()
             season = 1
             sm = re.search(r"\b(?:S|Season\s*)(\d{1,2})\s*$", title_part, re.IGNORECASE)
             if sm:
@@ -365,6 +387,38 @@ def parse_volume_guess(volume_name: str) -> dict[str, Any]:
             "episode_start": 1,
             "episode_end": None,
             "confidence": "medium",
+        }
+
+    # Pattern 3b: "Andor Complete First Season D2", "Show The Complete Second Season Disc 1", "Show Season One D3"
+    _season_word_map = {
+        "first": 1, "one": 1, "1st": 1,
+        "second": 2, "two": 2, "2nd": 2,
+        "third": 3, "three": 3, "3rd": 3,
+        "fourth": 4, "four": 4, "4th": 4,
+        "fifth": 5, "five": 5, "5th": 5,
+        "sixth": 6, "six": 6, "6th": 6,
+        "seventh": 7, "seven": 7, "7th": 7,
+        "eighth": 8, "eight": 8, "8th": 8,
+        "ninth": 9, "nine": 9, "9th": 9,
+        "tenth": 10, "ten": 10, "10th": 10,
+    }
+    m = re.match(
+        r"^(.+?)\s+(?:(?:the\s+)?(?:complete\s+)?(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|1st|2nd|3rd|4th|5th|6th|7th|8th|9th|10th)\s+season|season\s+(one|two|three|four|five|six|seven|eight|nine|ten)|(?:the\s+)?complete\s+series)(?:\s*(?:d(?:isc|isk)?)\s*(\d{1,2}))?\b",
+        normalized,
+        re.IGNORECASE,
+    )
+    if m:
+        word = (m.group(2) or m.group(3) or "").lower()
+        p3b_season = _season_word_map.get(word, 1)
+        p3b_disc = int(m.group(4)) if m.group(4) else disc_num
+        return {
+            "media_type": "tv-season",
+            "title": smart_title(m.group(1)),
+            "season": p3b_season,
+            "disc_num": p3b_disc,
+            "episode_start": 1,
+            "episode_end": None,
+            "confidence": "high",
         }
 
     # Pattern 3b: "Andor Complete First Season D2", "Show The Complete Second Season Disc 1", "Show Season One D3"

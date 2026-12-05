@@ -303,15 +303,47 @@ def test_dual_drive_simultaneous_s2d1_and_s2d2_launch_non_overlapping(tmp_path: 
         locks_dir=tmp_path / "locks",
         sleep_fn=lambda _: None,
     )
+    # Pass 1: S2D1 launches immediately, S2D2 defers cleanly until S2D1 finishes probing and publishes its slot file
     res = ripper.scan_once(dry_run=False, debounce_seconds=0.0)
     assert res["ok"] is True
-    assert len(mon.started) == 2
+    assert len(mon.started) == 1
+    assert mon.started[0]["expected_volume"] == "ARRESTED_DEVELOPMENT_S2D1"
+    assert mon.started[0]["season"] == 2
+    assert mon.started[0]["episode_start"] == 1
+    d2_decs = [d for d in res["decisions"] if d.get("volume_name") == "ARRESTED_DEVELOPMENT_S2D2"]
+    assert d2_decs and d2_decs[0]["action"] == "skipped"
+    assert d2_decs[0]["reason"].startswith("waiting_for_earlier_disc_slot:")
 
+    # Pass 2: Once S2D1 is active and has published its finalized slot reservation (e.g. 4 episodes),
+    # S2D2 launches at episode_start=5 (never using a bogus hardcoded 6-per-disc guess!)
+    d1_pid = os.getpid()
+    slots_dir = tmp_path / "cache" / "active-tv-slots"
+    slots_dir.mkdir(parents=True, exist_ok=True)
+    (slots_dir / f"pid-{d1_pid}.json").write_text(
+        json.dumps(
+            {
+                "pid": d1_pid,
+                "title": "Arrested Development",
+                "season": 2,
+                "episode_start": 1,
+                "episode_count": 4,
+            }
+        ),
+        encoding="utf-8",
+    )
+    drives[0]["active_rip"] = {
+        "pid": d1_pid,
+        "disk_id": "disk5",
+        "device": "disc:0",
+        "expected_volume": "ARRESTED_DEVELOPMENT_S2D1",
+        "queue_meta": {"title": "Arrested Development", "season": 2, "episode_start": 1},
+    }
+    res2 = ripper.scan_once(dry_run=False, debounce_seconds=0.0)
+    assert res2["ok"] is True
+    assert len(mon.started) == 2
     by_vol = {call["expected_volume"]: call for call in mon.started}
-    assert by_vol["ARRESTED_DEVELOPMENT_S2D1"]["season"] == 2
-    assert by_vol["ARRESTED_DEVELOPMENT_S2D1"]["episode_start"] == 1
     assert by_vol["ARRESTED_DEVELOPMENT_S2D2"]["season"] == 2
-    assert by_vol["ARRESTED_DEVELOPMENT_S2D2"]["episode_start"] == 7
+    assert by_vol["ARRESTED_DEVELOPMENT_S2D2"]["episode_start"] == 5
 
 
 def test_disc2_after_disc1_on_nas_starts_at_max_plus_one(tmp_path: Path):

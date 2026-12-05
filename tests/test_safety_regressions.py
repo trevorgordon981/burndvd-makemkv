@@ -180,7 +180,7 @@ class TestFinding3FallbackUnverifiedEpisodeIdentity(unittest.TestCase):
                 f1.write_bytes(b"ep-b")
                 return models.FallbackResult(ok=True, files=[f0, f1], playlists_remuxed=2)
 
-            with mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "staging"),                  mock.patch.object(burndvd.nas, "LOCAL_LOCK_BASE", root / "locks"),                  mock.patch.object(ripper, "_free_gb", return_value=500.0),                  mock.patch.object(ripper.subprocess, "Popen", return_value=FakePopen(['MSG:5003,0,0,"fail"'], returncode=1)),                  mock.patch.object(ripper, "mkvmerge_fallback_rip", side_effect=fake_fallback),                  mock.patch.object(ripper, "ffprobe_dur_s", return_value=1440.0),                  mock.patch.object(ripper, "_alt_playlist_duplicate", return_value=False):
+            with mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "staging"),                  mock.patch.object(burndvd.nas, "LOCAL_LOCK_BASE", root / "locks"),                  mock.patch.object(ripper, "_free_gb", return_value=500.0), mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]),                  mock.patch.object(ripper.subprocess, "Popen", return_value=FakePopen(['MSG:5003,0,0,"fail"'], returncode=1)),                  mock.patch.object(ripper, "mkvmerge_fallback_rip", side_effect=fake_fallback),                  mock.patch.object(ripper, "ffprobe_dur_s", return_value=1440.0),                  mock.patch.object(ripper, "_alt_playlist_duplicate", return_value=False):
                 ok, res = ripper.rip(args, item, info, [9, 7], season, {}, 5)
 
             self.assertTrue(ok, res)
@@ -249,7 +249,7 @@ class TestFinding3FallbackUnverifiedEpisodeIdentity(unittest.TestCase):
                     file_playlists={str(f0): "00007.mpls", str(f1): "00009.mpls"},
                 )
 
-            with mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "staging"),                  mock.patch.object(burndvd.nas, "LOCAL_LOCK_BASE", root / "locks"),                  mock.patch.object(ripper, "_free_gb", return_value=500.0),                  mock.patch.object(ripper.subprocess, "Popen", return_value=FakePopen(['MSG:5003,0,0,"fail"'], returncode=1)),                  mock.patch.object(ripper, "mkvmerge_fallback_rip", side_effect=fake_fallback),                  mock.patch.object(ripper, "ffprobe_dur_s", return_value=1440.0),                  mock.patch.object(ripper, "_alt_playlist_duplicate", return_value=False):
+            with mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "staging"),                  mock.patch.object(burndvd.nas, "LOCAL_LOCK_BASE", root / "locks"),                  mock.patch.object(ripper, "_free_gb", return_value=500.0), mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]),                  mock.patch.object(ripper.subprocess, "Popen", return_value=FakePopen(['MSG:5003,0,0,"fail"'], returncode=1)),                  mock.patch.object(ripper, "mkvmerge_fallback_rip", side_effect=fake_fallback),                  mock.patch.object(ripper, "ffprobe_dur_s", return_value=1440.0),                  mock.patch.object(ripper, "_alt_playlist_duplicate", return_value=False):
                 ok, res = ripper.rip(args, item, info, [9, 7], season, {}, 5)
 
             self.assertTrue(ok, res)

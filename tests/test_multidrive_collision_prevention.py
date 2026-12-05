@@ -398,7 +398,7 @@ class MultiDriveCollisionPreventionTests(unittest.TestCase):
             try:
                 with mock.patch.dict(
                     os.environ,
-                    {"BURNDVD_LOCK_DIR": str(lock_dir), drive.DRIVE_DEVICE_ENV: "/dev/disk6"},
+                    {"BURNDVD_LOCK_DIR": str(lock_dir), drive.DRIVE_DEVICE_ENV: "/dev/disk6", drive.IDENTITY_MAP_ENV: str(root / "idmap.json")},
                     clear=False,
                 ):
                     with drive.disc_slot_lock("disc:0", target=args):
@@ -485,7 +485,7 @@ class MultiDriveCollisionPreventionTests(unittest.TestCase):
                 observed["disc0_locked_during_popen"] = self._external_slot_locked("disc:0", lock_dir)
                 observed["disc1_locked_during_popen"] = self._external_slot_locked("disc:1", lock_dir)
                 staging_dir = Path(cmd[-1])
-                (staging_dir / "title_t00.mkv").write_bytes(b"fake-mkv-payload")
+                p_mkv = staging_dir / "title_t00.mkv"; p_mkv.write_bytes(b"fake-mkv-payload"); os.truncate(p_mkv, 100000)
                 return SimpleNamespace(
                     stdout=io.StringIO('MSG:5036,0,1,"Copy complete. 1 titles saved."\n'),
                     returncode=0,
@@ -496,13 +496,15 @@ class MultiDriveCollisionPreventionTests(unittest.TestCase):
 
             with mock.patch.dict(
                 os.environ,
-                {"BURNDVD_LOCK_DIR": str(lock_dir), drive.DRIVE_DEVICE_ENV: "/dev/disk6"},
+                {"BURNDVD_LOCK_DIR": str(lock_dir), drive.DRIVE_DEVICE_ENV: "/dev/disk6", drive.IDENTITY_MAP_ENV: str(root / "idmap.json")},
                 clear=False,
             ):
                 with drive.disc_slot_lock("disc:0", target=args):
                     with mock.patch.object(ripper, "resolve_makemkv_device", return_value="disc:1"), \
                          mock.patch.object(ripper, "resolve_nas_path", side_effect=lambda p, **_: p), \
                          mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "stage"), \
+                         mock.patch.object(ripper, "ffprobe_dur_s", return_value=6300.0), \
+                         mock.patch.object(probe, "_optical_mounts", return_value=[]), \
                          mock.patch.object(ripper.subprocess, "Popen", side_effect=fake_popen):
                         ok, payload = ripper.rip_disc(args, item, info, [0], target_dir, state, 1)
 
@@ -576,7 +578,7 @@ class MultiDriveCollisionPreventionTests(unittest.TestCase):
                     )
                 seen.append(("rip", cmd[cmd.index("mkv") + 1], locked_now))
                 staging_dir = Path(cmd[-1])
-                (staging_dir / "title_t00.mkv").write_bytes(b"fake-mkv-payload")
+                p_mkv = staging_dir / "title_t00.mkv"; p_mkv.write_bytes(b"fake-mkv-payload"); os.truncate(p_mkv, 100000)
                 return SimpleNamespace(
                     stdout=io.StringIO('MSG:5036,0,1,"Copy complete. 1 titles saved."\n'),
                     returncode=0,
@@ -587,7 +589,7 @@ class MultiDriveCollisionPreventionTests(unittest.TestCase):
 
             with mock.patch.dict(
                 os.environ,
-                {"BURNDVD_LOCK_DIR": str(lock_dir), drive.DRIVE_DEVICE_ENV: "/dev/disk6"},
+                {"BURNDVD_LOCK_DIR": str(lock_dir), drive.DRIVE_DEVICE_ENV: "/dev/disk6", drive.IDENTITY_MAP_ENV: str(root / "idmap.json")},
                 clear=False,
             ):
                 with drive.disc_slot_lock("disc:0", target=args):
@@ -601,6 +603,8 @@ class MultiDriveCollisionPreventionTests(unittest.TestCase):
                     with mock.patch.object(ripper, "resolve_makemkv_device", return_value="disc:0"), \
                          mock.patch.object(ripper, "resolve_nas_path", side_effect=lambda p, **_: p), \
                          mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "stage"), \
+                         mock.patch.object(ripper, "ffprobe_dur_s", return_value=6300.0), \
+                         mock.patch.object(probe, "_optical_mounts", return_value=[]), \
                          mock.patch.object(ripper.subprocess, "Popen", side_effect=fake_popen):
                         ok, payload = ripper.rip_disc(args, item, info, [0], target_dir, state, 1)
                     self.assertTrue(ok, payload)
@@ -678,7 +682,7 @@ class MultiDriveCollisionPreventionTests(unittest.TestCase):
             with drive.disc_slot_lock("disc:1", lock_dir=lock_dir):
                 with mock.patch.dict(
                     os.environ,
-                    {"BURNDVD_LOCK_DIR": str(lock_dir), drive.DRIVE_DEVICE_ENV: "/dev/disk6"},
+                    {"BURNDVD_LOCK_DIR": str(lock_dir), drive.DRIVE_DEVICE_ENV: "/dev/disk6", drive.IDENTITY_MAP_ENV: str(root / "idmap.json")},
                     clear=False,
                 ), \
                      mock.patch.object(sys, "argv", argv), \
@@ -741,7 +745,9 @@ class MultiDriveCollisionPreventionTests(unittest.TestCase):
 
             def _enum(row_text):
                 def _run(cmd, **_):
-                    assert cmd == [fake_mkv, "-r", "info", "list"], cmd
+                    if cmd and cmd[0] == "ioreg":
+                        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+                    assert cmd in ([fake_mkv, "-r", "info", "list"], [fake_mkv, "-r", "--noscan", "info", "list"]), cmd
                     return SimpleNamespace(returncode=0, stdout=row_text, stderr="")
                 return _run
 
@@ -837,7 +843,7 @@ class MultiDriveCollisionPreventionTests(unittest.TestCase):
 
             self.assertIsNotNone(info)
             self.assertEqual(
-                probe_checks["parent_locks"],
+                [x for x in probe_checks["parent_locks"] if x != "makemkv-bus-enum.lock"],
                 ["dev-disk6.lock", "disc-0.lock", "serial-ABCDEF123456.lock"],
             )
             self.assertTrue(probe_checks["child_probe_blocked"])

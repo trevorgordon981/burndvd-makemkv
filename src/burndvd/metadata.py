@@ -413,6 +413,9 @@ def active_tv_slots_dir(slots_dir: Path | str | None = None) -> Path:
     env_dir = os.environ.get(ACTIVE_TV_SLOTS_ENV, "").strip()
     if env_dir:
         return Path(env_dir)
+    cache_dir = os.environ.get("BURNDVD_CACHE_DIR", "").strip()
+    if cache_dir:
+        return Path(cache_dir) / "active-tv-slots"
     return Path.home() / ".cache" / "burndvd" / "active-tv-slots"
 
 
@@ -674,23 +677,40 @@ def resolve_tv_disc_episode_start(
             break
 
     est = (dn - 1) * ep_cnt + 1
+    known_max = max(max_existing, max_res_end)
+
+    def _range_overlaps(start_ep: int) -> bool:
+        end_ep = start_ep + ep_cnt - 1
+        if any(e in existing_set for e in range(start_ep, end_ep + 1)):
+            return True
+        return any(rs <= end_ep and start_ep <= re_ for rs, re_ in res_ranges)
+
+    if max_existing > 0 and not has_earlier_pending and not res_ranges:
+        ideal = max_existing + 1
+    elif known_max > 0:
+        after_known = known_max + 1
+        ideal = after_known if dn == 2 else max(after_known, est)
+    else:
+        ideal = est
+
     if req <= 1:
-        if max_existing > 0 and not has_earlier_pending and not res_ranges:
-            return max_existing + 1
-        if max_res_end > 0 or max_existing > 0:
-            after_known = max(max_existing, max_res_end) + 1
-            return after_known if dn == 2 else max(after_known, est)
-        return est
+        return ideal
 
     # For pre-estimated starts > 1 (e.g. from auto_ripper), advance past any
     # existing/reserved earlier-disc range that turned out larger than estimated.
-    req_end = req + ep_cnt - 1
-    overlaps_existing = any(e in existing_set for e in range(req, req_end + 1))
-    overlaps_res = any(rs <= req_end and req <= re_ for rs, re_ in res_ranges)
-    if overlaps_existing or overlaps_res:
-        after_known = max(max_existing, max_res_end) + 1
+    if _range_overlaps(req):
+        after_known = known_max + 1
         if after_known > req:
             return after_known
+
+    # Also shrink over-estimated disc guesses (e.g. auto_ripper guessing 6 eps/disc
+    # when the probed disc has 3 or 4 episodes) when `ideal` is strictly smaller and
+    # non-overlapping with existing/reserved slots. Preserve explicit mid-series
+    # jumps (e.g. E99 on an empty NAS) that exceed any plausible per-disc guess.
+    max_plausible_guess = (dn - 1) * 12 + 1
+    if ideal < req and not _range_overlaps(ideal):
+        if (known_max > 0 and ideal == known_max + 1) or req <= max_plausible_guess:
+            return ideal
     return req
 
 
@@ -989,7 +1009,11 @@ def compute_next_tv_episode(
         if not occupied:
             next_ep = 1
         else:
-            cand = min(occupied)
+            min_occ = min(occupied)
+            # Scan from E01 whenever the lowest occupied episode leaves a plausible
+            # leading disc gap (e.g. E04-E06 on NAS while Disc 1 E01-E03 is missing).
+            # Preserve mid-series starts (e.g. Dragon Ball Super starting at E90).
+            cand = 1 if min_occ <= 24 else min_occ
             while cand in occupied:
                 cand += 1
             next_ep = cand

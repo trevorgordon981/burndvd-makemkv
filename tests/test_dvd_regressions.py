@@ -1443,7 +1443,8 @@ class TestDVD6AndDVD7CheckripAttributionAndJsonSchema(unittest.TestCase):
              mock.patch.object(checkrip, "active_watchers", return_value=[]), \
              mock.patch.object(checkrip, "connected_optical_drives", return_value=fake_drives), \
              mock.patch.object(checkrip, "_active_claim_devices", return_value={}), \
-             mock.patch.object(checkrip, "measure_rip_speeds", return_value={}):
+             mock.patch.object(checkrip, "measure_rip_speeds", return_value={}), \
+             mock.patch.object(checkrip.glob, "glob", return_value=[]):
             buf = io.StringIO()
             with mock.patch.object(sys, "argv", ["checkrip", "--json"]), contextlib.redirect_stdout(buf):
                 rc = checkrip.main()

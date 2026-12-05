@@ -146,7 +146,8 @@ class TestMultiDriveMakeMKVResolution(unittest.TestCase):
         ):
             self.assertEqual(drive.resolve_makemkv_device(args_pinned), "disc:0")
 
-        # Empty drive matching serial should NOT override device.
+        # Under serial-first --noscan (where MakeMKV reports state=0 for all drives),
+        # a unique optical serial match authoritatively resolves to that DRV:N (unverified).
         empty_serial_out = (
             'DRV:0,0,999,0,"BD-RE HL-DT-ST BD-RE BU40N 1.03 SIK95G426222","",""\n'
         )
@@ -157,7 +158,9 @@ class TestMultiDriveMakeMKVResolution(unittest.TestCase):
             "run",
             return_value=SimpleNamespace(returncode=0, stdout=empty_serial_out, stderr=""),
         ):
-            self.assertEqual(drive.resolve_makemkv_device(args_pinned), "disc:1")
+            res_ns = drive.resolve_makemkv_device(args_pinned)
+            self.assertEqual(res_ns, "disc:0")
+            self.assertFalse(res_ns.verified)
 
         # Timeout/OSError falls back gracefully to args.device.
         with mock.patch.dict(
@@ -239,12 +242,16 @@ class TestMultiDriveMakeMKVResolution(unittest.TestCase):
                 seen_devices.append(cmd[cmd.index("mkv") + 1])
                 sel = cmd[cmd.index("mkv") + 2]
                 out_dir = Path(cmd[cmd.index("mkv") + 3])
-                (out_dir / f"title_t{int(sel):02d}.mkv").write_bytes(b"fake-mkv-bytes")
+                p_mkv = out_dir / f"title_t{int(sel):02d}.mkv"
+                p_mkv.write_bytes(b"fake-mkv-bytes")
+                os.truncate(p_mkv, 1000000000)
                 return _FakePopen(['MSG:5036,0,1,"1 titles saved"'])
 
             with mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "staging"), \
                  mock.patch.object(burndvd.nas, "LOCAL_LOCK_BASE", root / "locks"), \
                  mock.patch.object(ripper, "_free_gb", return_value=500.0), \
+                 mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]), \
+                 mock.patch.object(ripper, "ffprobe_dur_s", return_value=1320.0), \
                  mock.patch.object(ripper, "resolve_makemkv_device", side_effect=lambda a: next(resolved_seq)), \
                  mock.patch.object(ripper.subprocess, "Popen", side_effect=fake_popen), \
                  mock.patch.object(ripper, "_alt_playlist_duplicate", return_value=False):
@@ -337,14 +344,15 @@ class TestParallelAndPipelinedVerify(unittest.TestCase):
             def fake_popen(cmd, **kwargs):
                 sel = cmd[cmd.index("mkv") + 2]
                 out_dir = Path(cmd[cmd.index("mkv") + 3])
-                (out_dir / f"title_t{int(sel):02d}.mkv").write_bytes(
-                    f"data-{sel}".encode("utf-8")
-                )
+                p_mkv = out_dir / f"title_t{int(sel):02d}.mkv"
+                p_mkv.write_bytes(f"data-{sel}".encode("utf-8"))
+                os.truncate(p_mkv, 1000000000)
                 return _FakePopen(['MSG:5036,0,1,"1 titles saved"'])
 
             with mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "staging"), \
                  mock.patch.object(burndvd.nas, "LOCAL_LOCK_BASE", root / "locks"), \
                  mock.patch.object(ripper, "_free_gb", return_value=500.0), \
+                 mock.patch.object(ripper, "ffprobe_dur_s", return_value=1320.0), \
                  mock.patch.object(ripper.subprocess, "Popen", side_effect=fake_popen), \
                  mock.patch.object(ripper, "_alt_playlist_duplicate", return_value=False), \
                  mock.patch.object(ripper, "verify", side_effect=spy_verify), \

@@ -354,7 +354,7 @@ class TestVobSubOcrV202(unittest.TestCase):
             srt = Path(td) / "dvd_ep.en.srt"
             sub = subocr.TrackInfo(index=2, codec="dvd_subtitle", lang="eng", title="", size_bytes=10000)
 
-            def fake_extract(cmd, capture_output=True, text=True):
+            def fake_extract(cmd, capture_output=True, text=True, **kw):
                 idx_arg = Path(cmd[-1].split(":", 1)[1])
                 idx_arg.write_text("# idx\n", encoding="utf-8")
                 idx_arg.with_suffix(".sub").write_bytes(b"\x00" * 64)

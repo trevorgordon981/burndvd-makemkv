@@ -29,8 +29,20 @@ def write_srt(cues: list[tuple[int, int, str]], path: Path) -> None:
                 )
                 idx += 1
             f.flush()
+            try:
+                os.fchmod(f.fileno(), 0o644)
+            except OSError:
+                pass
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
     except BaseException:
         try:
             tmp.unlink()

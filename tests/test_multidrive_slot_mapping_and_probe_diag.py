@@ -296,7 +296,7 @@ class TestReverseSlotAndBusyExclusion(unittest.TestCase):
                     state=str(root / "naruto.state.json"),
                     makemkvcon="/fake/makemkvcon",
                 )
-                with mock.patch.dict(os.environ, {"HOME": str(root)}), \
+                with mock.patch.dict(os.environ, {"HOME": str(root), "BURNDVD_CACHE_DIR": str(root / ".cache" / "burndvd"), "BURNDVD_IDENTITY_MAP": str(root / ".cache" / "burndvd" / "drive-identity-map.json")}), \
                      mock.patch.object(drive.subprocess, "run", side_effect=fake_run):
                     resolved = drive.resolve_makemkv_device(args_disk6)
                 self.assertEqual(resolved, "disc:0")
@@ -309,7 +309,7 @@ class TestReverseSlotAndBusyExclusion(unittest.TestCase):
                     state=str(root / "thor.state.json"),
                     makemkvcon="/fake/makemkvcon",
                 )
-                with mock.patch.dict(os.environ, {"HOME": str(root)}), \
+                with mock.patch.dict(os.environ, {"HOME": str(root), "BURNDVD_CACHE_DIR": str(root / ".cache" / "burndvd"), "BURNDVD_IDENTITY_MAP": str(root / ".cache" / "burndvd" / "drive-identity-map.json")}), \
                      mock.patch.object(drive.subprocess, "run", side_effect=fake_run):
                     self.assertEqual(drive.resolve_makemkv_device(args_disk5), "disc:1")
             finally:
@@ -352,13 +352,13 @@ class TestReverseSlotAndBusyExclusion(unittest.TestCase):
                 state=str(state_path),
                 makemkvcon="/fake/makemkvcon",
             )
-            with mock.patch.dict(os.environ, {"HOME": str(root)}), \
+            with mock.patch.dict(os.environ, {"HOME": str(root), "BURNDVD_CACHE_DIR": str(root / ".cache" / "burndvd"), "BURNDVD_IDENTITY_MAP": str(root / ".cache" / "burndvd" / "drive-identity-map.json")}), \
                  mock.patch.object(drive.subprocess, "run", side_effect=fake_run):
                 with self.assertRaises(drive.DriveSlotConflictError):
                     drive.resolve_makemkv_device(args)
 
             buf = io.StringIO()
-            with mock.patch.dict(os.environ, {"HOME": str(root)}), \
+            with mock.patch.dict(os.environ, {"HOME": str(root), "BURNDVD_CACHE_DIR": str(root / ".cache" / "burndvd"), "BURNDVD_IDENTITY_MAP": str(root / ".cache" / "burndvd" / "drive-identity-map.json")}), \
                  mock.patch.object(drive.subprocess, "run", side_effect=fake_run), \
                  mock.patch.object(probe, "_optical_mounts", return_value=[]), \
                  mock.patch.object(probe, "_drive_idx_from_args", return_value=1), \
@@ -1015,7 +1015,10 @@ def test_probe_persists_resolved_device_and_info_list_timeout_ge_45(monkeypatch,
     )
 
     def fake_run(cmd, **kwargs):
-        captured_timeouts.append(kwargs.get("timeout"))
+        if cmd and cmd[0] == "ioreg":
+            return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        if cmd and "makemkvcon" in str(cmd[0]) and "--noscan" not in cmd:
+            captured_timeouts.append(kwargs.get("timeout"))
         return types.SimpleNamespace(returncode=0, stdout=drv_out, stderr="")
 
     monkeypatch.setenv("BURNDVD_LOCK_DIR", str(tmp_path / "locks"))

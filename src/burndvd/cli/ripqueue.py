@@ -26,6 +26,7 @@ from burndvd.config import (
     load_user_config,
 )
 from burndvd.drive import (
+    DiscVolumeMismatchError,
     DriveSlotConflictError,
     _drive_identity,
     _drive_idx_from_args,
@@ -36,8 +37,10 @@ from burndvd.drive import (
     drive_released_marker_path,
     eject,
     invalidate_resolved_device_cache,
+    is_pinned_drive_target,
     mark_drive_released,
     pid_drive_claim,
+    remount_optical_volume,
     resolve_makemkv_device,
     slot_lock_scope,
 )
@@ -73,7 +76,11 @@ from burndvd.probe import (
     log_final_durations,
     scan_titles_json,
 )
-from burndvd.receipts import append_disc_receipt, disc_receipt_seen
+from burndvd.receipts import (
+    append_disc_receipt,
+    disc_receipt_seen,
+    disc_receipt_surviving_files,
+)
 from burndvd import ripper as _ripper
 from burndvd.ripper import (
     _FINALIZE_THREADS,
@@ -89,6 +96,7 @@ from burndvd.ripper import (
     rip,
     rip_double_feature,
     run_subocr_postrip,
+    run_tv_loudness_postrip,
     stall_byte,
     start_background_finalize,
     verify,
@@ -97,9 +105,11 @@ from burndvd.ripper import (
 from burndvd.selection import (
     automatic_review_contract_error,
     bound_physical_disc,
+    estimate_tv_disc_episode_count,
     existing_season_median_dur_s,
     log_title_audit,
     loose_match,
+    movie_multi_episode_guard_error,
     select_titles,
 )
 
@@ -158,6 +168,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-subocr",
         action="store_true",
         help="skip post-rip OCR of PGS subtitles to external .srt",
+    )
+    ap.add_argument(
+        "--no-loudness-norm",
+        action="store_true",
+        help="skip post-rip -23.10 LUFS audio loudness normalization for TV episodes",
     )
     ap.add_argument(
         "--no-split-playall",
@@ -226,6 +241,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="fail closed (exit 4) before staging if probed disc does not match configured show/volume intent",
     )
+    ap.add_argument(
+        "--allow-multi-episode-movie",
+        action="store_true",
+        help="allow ripping a disc with multiple episode-length titles as a movie (bypasses TV-disc guard)",
+    )
     return ap
 
 
@@ -282,16 +302,25 @@ def main() -> None:
         sys.exit(1)
 
     if args.scan:
-        try:
-            with slot_lock_scope():
+        with slot_lock_scope():
+            try:
                 resolved_device = resolve_makemkv_device(args)
                 args.device = resolved_device
                 with disc_slot_lock(args.device, target=args), pid_drive_claim(args.device, target=args):
                     sys.exit(scan_titles_json(args))
-        except DriveSlotConflictError as exc:
-            print(f"{C.RED}{exc}; refusing to touch busy optical drive.{C.R}", file=sys.stderr)
-            append_log(args, f"DRIVE_SLOT_BUSY {args.device} :: {exc}")
-            sys.exit(4)
+            except DiscVolumeMismatchError as exc:
+                remount_optical_volume(args)
+                print(
+                    f"{C.RED}{exc}; refusing optical read before staging.{C.R}",
+                    file=sys.stderr,
+                )
+                append_log(args, f"DISC_INTENT_MISMATCH {args.device} :: {exc}")
+                sys.exit(4)
+            except DriveSlotConflictError as exc:
+                remount_optical_volume(args)
+                print(f"{C.RED}{exc}; refusing to touch busy optical drive.{C.R}", file=sys.stderr)
+                append_log(args, f"DRIVE_SLOT_BUSY {args.device} :: {exc}")
+                sys.exit(4)
 
     if not args.queue:
         print(
@@ -301,26 +330,87 @@ def main() -> None:
         sys.exit(1)
 
     warn_state_location(args.state)
-    try:
-        with slot_lock_scope():
-            resolved_device = resolve_makemkv_device(args)
-            args.device = resolved_device
+    is_pinned = is_pinned_drive_target(args)
+    with slot_lock_scope():
+        try:
+            if not is_pinned:
+                resolved_device = resolve_makemkv_device(args)
+                args.device = resolved_device
             with contextlib.ExitStack() as lock_stack:
-                lock_stack.enter_context(disc_slot_lock(args.device, target=args))
-                lock_stack.enter_context(pid_drive_claim(args.device, target=args))
+                # For pinned physical drives, lock ONLY the immutable physical drive
+                # identity (serial-*.lock and/or dev-*.lock) across the outer retry/poll
+                # loop. Mutable disc-<resolved_N>.lock and pid-*.claim/disc are acquired
+                # ONLY after resolve_makemkv_device() returns the live slot inside
+                # probe_disc() and rip(), and released immediately on return/failure.
+                lock_stack.enter_context(
+                    disc_slot_lock(
+                        args.device,
+                        target=args,
+                        include_slot_lock=not is_pinned,
+                    )
+                )
+                lock_stack.enter_context(
+                    pid_drive_claim(
+                        args.device,
+                        target=args,
+                        include_disc=not is_pinned,
+                    )
+                )
                 _run_queue_session(
                     args,
                     _initial_drive_idx,
                     _initial_drive_id,
                     release_drive_lock=lock_stack.close,
+                    _caller_handles_abort_remount=True,
                 )
-    except DriveSlotConflictError as exc:
-        print(f"{C.RED}{exc}; refusing to touch busy optical drive.{C.R}", file=sys.stderr)
-        append_log(args, f"DRIVE_SLOT_BUSY {args.device} :: {exc}")
-        sys.exit(4)
+        except DiscVolumeMismatchError as exc:
+            remount_optical_volume(args)
+            print(
+                f"{C.RED}{exc}; refusing optical read before staging.{C.R}",
+                file=sys.stderr,
+            )
+            append_log(args, f"DISC_INTENT_MISMATCH {args.device} :: {exc}")
+            sys.exit(4)
+        except DriveSlotConflictError as exc:
+            remount_optical_volume(args)
+            print(f"{C.RED}{exc}; refusing to touch busy optical drive.{C.R}", file=sys.stderr)
+            append_log(args, f"DRIVE_SLOT_BUSY {args.device} :: {exc}")
+            sys.exit(4)
+        except SystemExit as exc:
+            if exc.code not in (0, None):
+                remount_optical_volume(args)
+            raise
+        except BaseException:
+            remount_optical_volume(args)
+            raise
 
 
 def _run_queue_session(
+    args,
+    _initial_drive_idx,
+    _initial_drive_id,
+    *,
+    release_drive_lock=None,
+    _caller_handles_abort_remount: bool = False,
+) -> None:
+    try:
+        _run_queue_session_body(
+            args,
+            _initial_drive_idx,
+            _initial_drive_id,
+            release_drive_lock=release_drive_lock,
+        )
+    except SystemExit as exc:
+        if not _caller_handles_abort_remount and exc.code not in (0, None):
+            remount_optical_volume(args)
+        raise
+    except BaseException:
+        if not _caller_handles_abort_remount:
+            remount_optical_volume(args)
+        raise
+
+
+def _run_queue_session_body(
     args,
     _initial_drive_idx,
     _initial_drive_id,
@@ -511,6 +601,13 @@ def _run_queue_session(
             eject(args)
             continue
         info = payload
+        if info is None:
+            print(
+                f"{C.RED}Probe refused or drive slot conflict on {args.device}; refusing optical read.{C.R}",
+                file=sys.stderr,
+            )
+            append_log(args, f"DRIVE_SLOT_BUSY {args.device} :: probe refused")
+            sys.exit(4)
 
         if isinstance(info, dict) and "titles" in info:
             try:
@@ -752,19 +849,30 @@ def _run_queue_session(
                     disc_args, f"TV_CONTRACT_FAIL {item.title} :: {contract_error}"
                 )
                 sys.exit(4)
-        if (
-            item.type == "tv-season"
-            and not disc_args.rerip_review
-            and disc_receipt_seen(Path(args.disc_receipts), fingerprint)
-        ):
-            print(
-                f"{C.RED}Physical disc fingerprint {fingerprint[:16]} was already "
-                f"published. Refusing re-rip; use --rerip-review to preserve a "
-                f"traceable comparison copy.{C.R}",
-                file=sys.stderr,
+        if item.type == "tv-season" and not disc_args.rerip_review:
+            receipt_seen, surviving_files = disc_receipt_surviving_files(
+                Path(args.disc_receipts), fingerprint
             )
-            append_log(args, f"DUP_DISC {item.title} disc{disc_n} {fingerprint}")
-            sys.exit(4)
+            if receipt_seen:
+                files_detail = (
+                    f" Surviving/recorded file(s): {', '.join(surviving_files)}."
+                    if surviving_files
+                    else ""
+                )
+                print(
+                    f"{C.RED}Physical disc fingerprint {fingerprint[:16]} was already "
+                    f"published.{files_detail} Refusing re-rip; use --rerip-review to preserve a "
+                    f"traceable comparison copy.{C.R}",
+                    file=sys.stderr,
+                )
+                log_files = (
+                    f" files={'; '.join(surviving_files)}" if surviving_files else ""
+                )
+                append_log(
+                    args,
+                    f"DUP_DISC {item.title} disc{disc_n} {fingerprint}{log_files}",
+                )
+                sys.exit(4)
 
         if not strict_disc_match and not loose_match(label, item.title):
             print(f"{C.YLW}Disc label doesn't match expected '{item.title}'.{C.R}")
@@ -790,6 +898,16 @@ def _run_queue_session(
             print(
                 f"  {C.D}Season duration anchor: median {fmt_dur(season_median_s)}{C.R}"
             )
+        if item.type == "movie" and not getattr(disc_args, "allow_multi_episode_movie", False):
+            tv_guard_err = movie_multi_episode_guard_error(info, label=label)
+            if tv_guard_err:
+                print(
+                    f"{C.RED}{tv_guard_err}; refusing to rip as a movie. "
+                    f"Re-queue as tv-season or pass --allow-multi-episode-movie to override.{C.R}",
+                    file=sys.stderr,
+                )
+                append_log(args, f"MOVIE_TV_GUARD {item.title} :: {tv_guard_err}")
+                sys.exit(4)
         title_ids = select_titles(item, info, season_median_s=season_median_s)
         log_title_audit(
             args, item, info, title_ids, season_median_s=season_median_s
@@ -814,7 +932,16 @@ def _run_queue_session(
             and item.season > 0
             and not disc_args.rerip_review
         ):
-            planned_start = starting_ep(item, disc_n, state, target_dir=target)
+            est_ep_count = estimate_tv_disc_episode_count(
+                item,
+                info,
+                title_ids,
+                season_median_s=season_median_s,
+                no_split_playall=bool(getattr(disc_args, "no_split_playall", False)),
+            )
+            planned_start = starting_ep(
+                item, disc_n, state, target_dir=target, episode_count=est_ep_count
+            )
             ep_info = compute_next_tv_episode(
                 title=item.title,
                 season=int(item.season),
@@ -828,7 +955,7 @@ def _run_queue_session(
                 smart_start = resolve_tv_disc_episode_start(
                     requested_start=planned_start,
                     disc_n=disc_n,
-                    episode_count=len(title_ids),
+                    episode_count=est_ep_count,
                     existing_episodes=ep_info.get("existing_episodes") or (),
                     reservations=ep_info.get("reservations") or (),
                     pending_plans=ep_info.get("pending_plans") or (),
@@ -837,16 +964,20 @@ def _run_queue_session(
                 if smart_start != planned_start:
                     print(
                         f"  {C.B}Disc {disc_n}: non-overlapping TV episode start "
-                        f"E{planned_start} → E{smart_start} ({len(title_ids)} episodes){C.R}"
+                        f"E{planned_start} → E{smart_start} ({est_ep_count} episodes){C.R}"
                     )
                     planned_start = smart_start
                     item.episode_start = smart_start
             overlap_err, _ = find_episode_plan_conflict(
                 planned_start,
-                episode_count=len(title_ids),
+                episode_count=est_ep_count,
                 reservations=ep_info.get("reservations") or (),
                 pending_plans=ep_info.get("pending_plans") or (),
-                check_existing=False,
+                existing_episodes=ep_info.get("existing_episodes") or (),
+                check_existing=(
+                    item.expected_disc_episodes == 0
+                    and not bool(getattr(disc_args, "overwrite", False))
+                ),
             )
             if overlap_err:
                 print(
@@ -861,7 +992,7 @@ def _run_queue_session(
                 season=int(item.season),
                 target_root=str(item.target_root or target.parent),
                 episode_start=planned_start,
-                episode_count=len(title_ids),
+                episode_count=est_ep_count,
             )
 
         cur_item_idx = state["current_index"]
@@ -874,11 +1005,20 @@ def _run_queue_session(
         optical_done_for_disc = False
         ejected_for_disc = False
 
+        def _sync_resolved_drive_identity() -> None:
+            res_ser = getattr(disc_args, "_resolved_drive_serial", None)
+            res_node = getattr(disc_args, "_resolved_device_node", None)
+            if res_ser:
+                setattr(args, "_resolved_drive_serial", res_ser)
+            if res_node:
+                setattr(args, "_resolved_device_node", res_node)
+
         def _on_optical_done() -> None:
             nonlocal optical_done_for_disc, ejected_for_disc
             if optical_done_for_disc:
                 return
             optical_done_for_disc = True
+            _sync_resolved_drive_identity()
             if not will_have_more_items:
                 _release_optical_drive(should_eject=True)
                 ejected_for_disc = True
@@ -903,6 +1043,7 @@ def _run_queue_session(
                 disc_n,
                 on_optical_done=_on_optical_done,
             )
+        _sync_resolved_drive_identity()
         if not ok:
             invalidate_resolved_device_cache()
             print(f"{C.RED}Rip failed: {result}{C.R}")
@@ -1225,6 +1366,19 @@ def _run_queue_session(
                             )
                         )
                         needs_final_eject = True
+                    try:
+                        run_tv_loudness_postrip(disc_args, item, result["files"])
+                    except Exception as loud_exc:
+                        append_log(
+                            args,
+                            f"LOUDNESS_WARN {item.title} disc{disc_n} :: "
+                            f"{type(loud_exc).__name__}: {loud_exc}",
+                        )
+                        print(
+                            f"{C.YLW}Warning: TV loudness normalization failed "
+                            f"({type(loud_exc).__name__}: {loud_exc}); "
+                            f"verified media publication remains committed.{C.R}"
+                        )
                     try:
                         run_subocr_postrip(disc_args, result["files"])
                     except Exception as ocr_exc:

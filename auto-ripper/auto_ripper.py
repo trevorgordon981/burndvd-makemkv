@@ -37,6 +37,7 @@ from catalog_matcher import (  # noqa: E402
     DEFAULT_CATALOG_PATH,
     DEFAULT_LEDGER_PATH,
     DEFAULT_MATCH_THRESHOLD,
+    GENERIC_VOLUME_LABELS,
     CatalogMatchResult,
     CatalogStore,
 )
@@ -105,10 +106,21 @@ IGNORED_NAS_DIRS = {"_partial", "_review", ".Spotlight-V100", ".Trashes", "@eaDi
 
 VOLUME_SUFFIX_RE = re.compile(
     r"(?:[\s._-]+(?:UHD|4K|2160P|1080P|BD|BLURAY|BLU[\s-]?RAY|DVD|WW|NA|US|UK|EU|AU|JP|"
-    r"UPK\d+|DISC[\s._-]?\d+|D\d+|BONUS|EXTRAS|REMUX|HDR\d*|DV|F\d+))+$",
+    r"UPK\d+|DISC[\s._-]?\d+|D\d+|BONUS|EXTRAS|REMUX|HDR\d*|DV))+$",
     re.IGNORECASE,
 )
 YEAR_PAREN_RE = re.compile(r"\s*[\(\[](19\d{2}|20\d{2})[\)\]]\s*")
+TRACKER_PAREN_RE = re.compile(
+    r"\s*\(\s*(?:season\s+\d{1,2}|\d+-?pack|uc\s+library|us|uk|modern)\s*\)\s*",
+    re.IGNORECASE,
+)
+TV_FOLDER_BILINGUAL_EQUIVALENTS: dict[str, set[str]] = {
+    "demonslayerkimetsunoyaiba": {"demonslayer", "kimetsunoyaiba"},
+    "kimetsunoyaiba": {"demonslayer", "demonslayerkimetsunoyaiba"},
+    "attackontitanshingekinokyojin": {"attackontitan"},
+}
+TRANSIENT_BACKOFF_STEPS_SECONDS: tuple[float, ...] = (60.0, 120.0, 180.0)
+TRANSIENT_BACKOFF_STALE_SECONDS: float = 1800.0
 EPISODE_TAG_RE = re.compile(r"\bS(\d{1,2})E(\d{1,4})(?:\s*[-–]\s*E?(\d{1,4}))?\b", re.IGNORECASE)
 NOTES_VOLUME_RE = re.compile(r"\(([^()]+)\)\s*$")
 
@@ -466,16 +478,32 @@ def normalize_volume_metadata(
         and disc_num is not None
         and getattr(catalog_match, "candidates", None)
     ):
+        # Even on an ambiguous tie, never demote a multi-disc TV release to movie if top tied candidates are all TV Shows.
         top_cands = [c for c in catalog_match.candidates if isinstance(c, dict) and float(c.get("score") or 0) >= 0.80]
         if top_cands and all(c.get("tab") == "TV Shows" for c in top_cands):
             media_type = "tv-season"
 
+    # If catalog did not match a Movie and a multi-disc label already matches an existing NAS TV show
+    # directory (e.g. NARUTO_SHIPPUDEN_DISC1 -> <nas_root>/TV Shows/Naruto Shippuden), promote to tv-season.
+    if (
+        media_type != "tv-season"
+        and disc_num is not None
+        and (catalog_match is None or not catalog_match.matched)
+    ):
+        existing_tv_probe = _find_existing_nas_tv_dir(nas_root, "TV Shows", title) or _find_existing_nas_tv_dir(
+            nas_root, "TV Shows 4K", title
+        )
+        if existing_tv_probe is not None:
+            media_type = "tv-season"
+
+    # Strip tracker-only parentheticals like "(Season 1)", "(UC Library)", "(US)", "(4-Pack)" from TV titles
     if media_type == "tv-season":
-        m_cat_season = re.search(r"\s*\(\s*season\s+(\d{1,2})\s*\)\s*$", title, re.IGNORECASE)
-        if m_cat_season:
-            if season is None:
-                season = int(m_cat_season.group(1))
-            title = title[:m_cat_season.start()].strip()
+        m_cat_season = re.search(r"\s*\(\s*season\s+(\d{1,2})\s*\)\s*", title, re.IGNORECASE)
+        if m_cat_season and season is None:
+            season = int(m_cat_season.group(1))
+        cleaned_tv_title = _clean_tv_folder_name(title)
+        if cleaned_tv_title:
+            title = cleaned_tv_title
 
     if media_type == "tv-season" and season is None:
         season = 1
@@ -505,7 +533,11 @@ def normalize_volume_metadata(
 
     if media_type == "tv-season":
         subdir = "TV Shows 4K" if disc_format == "4K" else "TV Shows"
-        target_root = str(nas_root / subdir / title)
+        reused_dir = _find_existing_nas_tv_dir(nas_root, subdir, title)
+        if reused_dir is not None:
+            target_root = str(reused_dir)
+        else:
+            target_root = str(nas_root / subdir / _sanitize_smb_folder_name(title))
     else:
         subdir = "Movies 4K" if disc_format == "4K" else "Movies"
         target_root = str(nas_root / subdir)
@@ -528,6 +560,54 @@ def normalize_volume_metadata(
     }
 
 
+def _sanitize_smb_folder_name(name: str) -> str:
+    """Sanitize illegal SMB/filesystem characters cleanly for NAS folder names."""
+    s = (name or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"\s*:\s*", " - ", s)
+    s = re.sub(r"[/\\]+", "-", s)
+    s = re.sub(r'[?*<>|"]', "", s)
+    s = re.sub(r"\s+", " ", s).strip(" .")
+    return s
+
+
+def _clean_tv_folder_name(title: str) -> str:
+    """Strip tracker-only parentheticals and sanitize SMB-illegal characters for TV folder names."""
+    s = TRACKER_PAREN_RE.sub(" ", (title or "").strip())
+    s = re.sub(r"\s+", " ", s).strip()
+    return _sanitize_smb_folder_name(s)
+
+
+def _find_existing_nas_tv_dir(nas_root: Path, subdir: str, title: str) -> Optional[Path]:
+    """Scan existing directories in nas_root/subdir and reuse any existing matching show folder."""
+    lib_dir = Path(nas_root) / subdir
+    if not lib_dir.is_dir():
+        return None
+    target_keys = title_match_keys(title)
+    if not target_keys:
+        return None
+    sanitized_lower = _sanitize_smb_folder_name(title).lower()
+    matches: list[Path] = []
+    try:
+        for entry in sorted(lib_dir.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_dir() or entry.name.startswith(".") or entry.name in IGNORED_NAS_DIRS:
+                continue
+            if target_keys & title_match_keys(entry.name):
+                matches.append(entry)
+    except OSError:
+        return None
+    if not matches:
+        return None
+    for m in matches:
+        if m.name.lower() == sanitized_lower:
+            return m
+    spaced = [m for m in matches if " " in m.name]
+    if spaced:
+        return spaced[0]
+    return matches[0]
+
+
 def title_match_keys(text: str) -> set[str]:
     """Produce normalized comparison keys for NAS duplicate matching."""
     if not text:
@@ -539,6 +619,7 @@ def title_match_keys(text: str) -> set[str]:
             s = s[: -len(ext)]
             break
     s = YEAR_PAREN_RE.sub(" ", s)
+    s = TRACKER_PAREN_RE.sub(" ", s)
     s = VOLUME_SUFFIX_RE.sub("", s)
     s = s.replace("&", " and ")
     s = re.sub(r"[._-]+", " ", s)
@@ -567,6 +648,10 @@ def title_match_keys(text: str) -> set[str]:
             variants.add(v[4:].strip())
 
     keys = {re.sub(r"\s+", "", v) for v in variants if v.strip()}
+    for k in list(keys):
+        extra = TV_FOLDER_BILINGUAL_EQUIVALENTS.get(k)
+        if extra:
+            keys.update(extra)
     return {k for k in keys if k}
 
 
@@ -643,6 +728,7 @@ def check_nas_duplicate(
         return None
 
     if media_type == "movie":
+        # Never block Disc 2+ of a multi-disc volume against a single Movie file (classic TV-misclassification symptom)
         disc_num_val = meta.get("disc_num")
         if disc_num_val is not None and int(disc_num_val) >= 2:
             return None
@@ -692,6 +778,8 @@ def check_nas_duplicate(
         rec = completed_volumes[vol_key]
         rec_root = str(rec.get("target_root") or "")
         rec_root_l = rec_root.lower().rstrip("/")
+        # Cross-reference completed_volumes against real NAS state so stale/misfiled movie stubs
+        # or deleted/incomplete TV seasons never permanently block a legitimate TV rip!
         rec_was_movie = rec_root_l.endswith("/movies") or rec_root_l.endswith("/movies 4k")
         nas_tv_verified = False
         if not rec_was_movie:
@@ -707,12 +795,37 @@ def check_nas_duplicate(
                                 actual_eps |= _collect_tv_episodes(entry, int(season))
                     except OSError:
                         continue
+            actual_ep_nums = {ep for (s, ep) in actual_eps if season is None or s == int(season)}
+            raw_recorded_eps = rec.get("episodes")
+            recorded_eps: set[int] = set()
+            if isinstance(raw_recorded_eps, list):
+                for item in raw_recorded_eps:
+                    try:
+                        ep_i = int(item)
+                        if ep_i > 0:
+                            recorded_eps.add(ep_i)
+                    except (TypeError, ValueError):
+                        continue
+            # Require actual NAS episode evidence matching the expected range / recorded episodes / disc position
             if season is not None and ep_start is not None and ep_end is not None and ep_end >= ep_start:
                 wanted_rec = {(int(season), ep) for ep in range(int(ep_start), int(ep_end) + 1)}
                 nas_tv_verified = wanted_rec.issubset(actual_eps)
+            elif recorded_eps:
+                nas_tv_verified = recorded_eps.issubset(actual_ep_nums)
             else:
                 min_eps = int(meta.get("expected_disc_episodes") or rec.get("expected_disc_episodes") or 2)
-                nas_tv_verified = len(actual_eps) >= max(1, min_eps)
+                disc_num_val = meta.get("disc_num")
+                if disc_num_val == 1:
+                    nas_tv_verified = (1 in actual_ep_nums) and (len(actual_ep_nums) >= max(1, min_eps))
+                elif disc_num_val is not None and int(disc_num_val) > 1:
+                    dn_i = int(disc_num_val)
+                    nas_tv_verified = (
+                        bool(actual_ep_nums)
+                        and max(actual_ep_nums) >= dn_i
+                        and len(actual_ep_nums) >= max(min_eps, dn_i)
+                    )
+                else:
+                    nas_tv_verified = len(actual_ep_nums) >= max(1, min_eps)
         if nas_tv_verified:
             return {
                 "matched": True,
@@ -748,6 +861,513 @@ def check_nas_duplicate(
     return None
 
 
+def _humanize_snake(text: str) -> str:
+    cleaned = re.sub(r"[_-]+", " ", (text or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return "Skipped by auto-ripper"
+    return cleaned[0].upper() + cleaned[1:]
+
+
+def _format_cooldown_expiry(iso_str: str) -> str:
+    raw = (iso_str or "").strip()
+    if not raw:
+        return "cooldown expires"
+    try:
+        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        local_dt = parsed.astimezone()
+        tz_name = local_dt.tzname() or "local"
+        return local_dt.strftime(f"%b %-d, %-I:%M %p {tz_name}")
+    except Exception:  # noqa: BLE001
+        return raw.replace("T", " ").replace("Z", " UTC")
+
+
+def format_skip_reason(
+    reason: str,
+    *,
+    title: Optional[str] = None,
+    fmt: Optional[str] = None,
+    existing_path: Optional[str] = None,
+    suggested_title: Optional[str] = None,
+    volume_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Translate a raw auto_ripper skip/error reason into crisp UI fields.
+
+    Returns dict with keys: code, label, detail, severity (info|warn|danger), safe_to_eject.
+    Never exposes raw snake_case identifiers in label or detail.
+    """
+    raw = (reason or "").strip()
+    low = raw.lower()
+    fmt_up = (fmt or "").strip().upper()
+    display_title = (title or suggested_title or "").strip()
+
+    # 1. Already on NAS
+    if low.startswith("already_on_nas:"):
+        rel = raw.split(":", 1)[1].strip()
+        inferred_fmt = ""
+        if "4k" in rel.lower() or fmt_up in {"4K", "UHD"}:
+            inferred_fmt = "4K"
+        elif fmt_up == "DVD":
+            inferred_fmt = "DVD"
+        elif fmt_up in {"BD", "BLURAY", "BLU-RAY"} or rel.lower().startswith(("movies/", "tv shows/")):
+            inferred_fmt = "Blu-ray" if fmt_up in {"BD", "BLURAY", "BLU-RAY"} else ""
+        label = f"Already on NAS ({inferred_fmt})" if inferred_fmt else "Already on NAS"
+        detail = f"Already exists at {rel} — safe to eject" if rel else "Already exists on NAS — safe to eject"
+        return {
+            "code": "already_on_nas",
+            "label": label,
+            "detail": detail,
+            "severity": "info",
+            "safe_to_eject": True,
+        }
+
+    # 2. Already completed / ripped previously
+    if low.startswith("volume_already_ripped:") or low in {"already_completed", "completed_volumes"} or low.startswith("already_completed:"):
+        who = display_title or (raw.split(":", 1)[1].strip() if ":" in raw else "") or (volume_name or "This disc")
+        return {
+            "code": "already_completed",
+            "label": "Already ripped",
+            "detail": f"{who} was already ripped — safe to eject",
+            "severity": "info",
+            "safe_to_eject": True,
+        }
+
+    # 3. Bad-disc cooldown
+    if low.startswith("bad_disc_cooldown"):
+        until_str = ""
+        cause_str = ""
+        m = re.match(r"^bad_disc_cooldown_until:([^\s(]+)(?:\s*\((.*)\))?$", raw)
+        if m:
+            until_str = _format_cooldown_expiry(m.group(1))
+            cause_raw = (m.group(2) or "").strip()
+            if cause_raw:
+                cause_str = _humanize_snake(cause_raw) if ("_" in cause_raw and " " not in cause_raw) else cause_raw
+        elif ":" in raw:
+            cause_str = _humanize_snake(raw.split(":", 1)[1].strip())
+        parts = []
+        if cause_str:
+            parts.append(f"Prior rip failed: {cause_str}")
+        else:
+            parts.append("Prior rip failed")
+        if until_str:
+            parts.append(f"cooldown until {until_str}")
+        return {
+            "code": "bad_disc_cooldown",
+            "label": "On cooldown (prior rip failed)",
+            "detail": " — ".join(parts),
+            "severity": "danger",
+            "safe_to_eject": True,
+        }
+
+    # 3b. Short transient retry backoff
+    if low.startswith("transient_retry_backoff"):
+        until_str = ""
+        cause_str = ""
+        m = re.match(r"^transient_retry_backoff_until:([^\s(]+)(?:\s*\((.*)\))?$", raw)
+        if m:
+            until_str = _format_cooldown_expiry(m.group(1))
+            cause_raw = (m.group(2) or "").strip()
+            if cause_raw:
+                cause_str = _humanize_snake(cause_raw) if ("_" in cause_raw and " " not in cause_raw) else cause_raw
+        detail_parts = ["Temporary error — retrying automatically"]
+        if cause_str:
+            detail_parts.append(cause_str)
+        if until_str:
+            detail_parts.append(f"next retry at {until_str}")
+        return {
+            "code": "transient_retry_backoff",
+            "label": "Retrying shortly (temporary error)",
+            "detail": " — ".join(detail_parts),
+            "severity": "info",
+            "safe_to_eject": False,
+        }
+
+    # 3c. Waiting for an earlier disc of the same season to finish probing & publish its episode slot
+    if low.startswith("waiting_for_earlier_disc_slot"):
+        suffix = raw.split(":", 1)[1].strip() if ":" in raw else ""
+        detail = (
+            f"Waiting for earlier disc ({suffix}) to finish probing its episode count before launching"
+            if suffix
+            else "Waiting for earlier disc of the same season to finish probing before launching"
+        )
+        return {
+            "code": "waiting_for_earlier_disc_slot",
+            "label": "Waiting for earlier disc to finish probing",
+            "detail": detail,
+            "severity": "info",
+            "safe_to_eject": False,
+        }
+
+    # 4. Pending / needs title confirmation
+    if low.startswith(("needs_confirmation", "pending_confirmation", "unmatched")):
+        sug = (suggested_title or display_title or "").strip()
+        if not sug and ":" in raw:
+            sug = raw.split(":", 1)[1].strip()
+        detail = f"Confirm title (suggested: {sug}) before ripping" if sug else "Confirm disc title before ripping"
+        return {
+            "code": "needs_confirmation",
+            "label": "Waiting for title confirmation",
+            "detail": detail,
+            "severity": "warn",
+            "safe_to_eject": False,
+        }
+
+    # 5. Auto-ripper paused / disabled
+    if low == "auto_ripper_disabled":
+        return {
+            "code": "auto_ripper_disabled",
+            "label": "Auto-ripper paused",
+            "detail": "Auto-ripper is paused — click Start Rip manually or re-enable auto-ripper",
+            "severity": "warn",
+            "safe_to_eject": False,
+        }
+
+    # 6. Active rip conflicts
+    if low.startswith("active_rip_same_title:"):
+        rest = raw.split(":", 1)[1].strip()
+        pid_m = re.search(r"\bpid=(\d+)", rest)
+        pid_txt = f" (PID {pid_m.group(1)})" if pid_m else ""
+        rip_title = re.sub(r"\s*\bpid=\d+.*$", "", rest).strip() or display_title or "this title"
+        return {
+            "code": "active_rip_same_title",
+            "label": "Waiting on active rip",
+            "detail": f"{rip_title} is already ripping/verifying{pid_txt} — will start once finished",
+            "severity": "warn",
+            "safe_to_eject": False,
+        }
+
+    if low == "duplicate_movie_title_in_other_drive":
+        who = display_title or "This movie"
+        return {
+            "code": "duplicate_movie_title",
+            "label": "Same movie in another drive",
+            "detail": f"{who} is already ripping in another bay",
+            "severity": "warn",
+            "safe_to_eject": False,
+        }
+
+    if low.startswith("same_disc_finalizing:"):
+        pid_m = re.search(r"\bpid=(\d+)", raw)
+        pid_txt = f" (PID {pid_m.group(1)})" if pid_m else ""
+        return {
+            "code": "same_disc_finalizing",
+            "label": "Finalizing previous rip",
+            "detail": f"Still verifying or moving this disc to NAS{pid_txt} — safe to eject once optical is free",
+            "severity": "info",
+            "safe_to_eject": True,
+        }
+
+    if low.startswith(("drive_actively_ripping:", "active_rip:", "active_rip_on_device:", "active_rip_on_disk:", "active_rip_same_volume:")):
+        pid_m = re.search(r"\bpid=(\d+)", raw)
+        pid_txt = f" (PID {pid_m.group(1)})" if pid_m else ""
+        return {
+            "code": "active_rip",
+            "label": "Active rip in progress",
+            "detail": f"Drive or disc already has an active rip{pid_txt}",
+            "severity": "info",
+            "safe_to_eject": False,
+        }
+
+    if low.startswith(("disc_slot_flock_busy:", "per_disc_lock_busy:", "drive_already_launched_this_pass:")):
+        return {
+            "code": "drive_busy",
+            "label": "Drive lock busy",
+            "detail": "Another scan or rip launch holds this drive — retrying automatically",
+            "severity": "warn",
+            "safe_to_eject": False,
+        }
+
+    if low == "drutil_bus_busy":
+        return {
+            "code": "drutil_bus_busy",
+            "label": "Optical bus busy",
+            "detail": "Optical drive bus is busy — auto-ripper will retry on the next scan",
+            "severity": "warn",
+            "safe_to_eject": False,
+        }
+
+    if low == "drive_not_resolved_in_snapshot":
+        return {
+            "code": "drive_initializing",
+            "label": "Drive still initializing",
+            "detail": "Disc mounted — waiting for optical drive slot mapping to settle",
+            "severity": "warn",
+            "safe_to_eject": False,
+        }
+
+    if low.startswith("start_rip_failed:"):
+        err_msg = raw.split(":", 1)[1].strip() or "Could not start rip"
+        return {
+            "code": "start_rip_failed",
+            "label": "Rip failed to start",
+            "detail": err_msg,
+            "severity": "danger",
+            "safe_to_eject": False,
+        }
+
+    if low in {"no_media", "not_mounted", "mount_missing"}:
+        return {
+            "code": "no_media",
+            "label": "No readable media",
+            "detail": "Disc is not mounted or readable yet",
+            "severity": "warn",
+            "safe_to_eject": False,
+        }
+
+    # Generic fallback — never expose raw snake_case
+    if ":" in raw:
+        head, tail = raw.split(":", 1)
+        head_h = _humanize_snake(head)
+        tail_s = tail.strip()
+        if "_" in tail_s and " " not in tail_s:
+            tail_s = _humanize_snake(tail_s)
+        return {
+            "code": "other",
+            "label": head_h,
+            "detail": f"{head_h}: {tail_s}" if tail_s else head_h,
+            "severity": "warn",
+            "safe_to_eject": False,
+        }
+
+    human = _humanize_snake(raw)
+    return {
+        "code": "other",
+        "label": human,
+        "detail": human,
+        "severity": "warn",
+        "safe_to_eject": False,
+    }
+
+
+def enrich_drives_with_skip_reasons(
+    snap: dict[str, Any],
+    *,
+    state_path: Path = DEFAULT_STATE_PATH,
+    nas_root: Path = DEFAULT_NAS_ROOT,
+    now: Optional[float] = None,
+) -> dict[str, Any]:
+    """Attach plain-English skip reason fields onto every drive in a snapshot.
+
+    Reads persisted `last_scan_decisions` from `auto_ripper_state.json`, validates
+    that cached transient reasons are still current, and falls back to live checks
+    (`auto_ripper_disabled`, active-rip conflicts, `bad_discs`, `check_nas_duplicate`,
+    `completed_volumes`, `pending_confirmations`, `drutil_bus_busy`) for any seated
+    idle disc that hasn't been scanned yet.
+    """
+    now_ts = float(now if now is not None else time.time())
+    state: dict[str, Any] = {}
+    if state_path and Path(state_path).is_file():
+        try:
+            loaded = json.loads(Path(state_path).read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                state = loaded
+        except (OSError, json.JSONDecodeError):
+            state = {}
+
+    last_decisions = state.get("last_scan_decisions")
+    if not isinstance(last_decisions, dict):
+        last_decisions = {}
+    bad_discs = state.get("bad_discs") if isinstance(state.get("bad_discs"), dict) else {}
+    completed_vols = state.get("completed_volumes") if isinstance(state.get("completed_volumes"), dict) else {}
+    pending_conf = state.get("pending_confirmations") if isinstance(state.get("pending_confirmations"), dict) else {}
+    enabled = bool(state.get("enabled", True))
+    active_rips = list(snap.get("active_rips") or [])
+    drives = snap.get("drives") or []
+    for drv in drives:
+        ar = drv.get("active_rip")
+        if ar and ar not in active_rips:
+            active_rips.append(ar)
+
+    busy_stages = {"ripping", "probing", "verifying", "publishing", "subocr", "moving_to_nas"}
+
+    def _set_fields(drv: dict[str, Any], info: Optional[dict[str, Any]], *, raw_reason: Optional[str] = None, ts: Optional[str] = None) -> None:
+        if not info:
+            drv["skip_reason_label"] = None
+            drv["skip_reason_detail"] = None
+            drv["skip_reason_code"] = None
+            drv["skip_reason_raw"] = None
+            drv["skip_reason_severity"] = None
+            drv["skip_safe_to_eject"] = False
+            drv["skip_reason_ts"] = None
+            return
+        drv["skip_reason_label"] = info["label"]
+        drv["skip_reason_detail"] = info["detail"]
+        drv["skip_reason_code"] = info["code"]
+        drv["skip_reason_raw"] = raw_reason
+        drv["skip_reason_severity"] = info.get("severity", "warn")
+        drv["skip_safe_to_eject"] = bool(info.get("safe_to_eject", False))
+        drv["skip_reason_ts"] = ts
+
+    for drv in drives:
+        _set_fields(drv, None)
+        if not drv.get("media_present"):
+            continue
+
+        active_rip = drv.get("active_rip")
+        stage = str(drv.get("stage") or "idle").lower()
+        optical_free = bool(drv.get("optical_free"))
+        vol_name = str(drv.get("volume_name") or "").strip()
+        vol_key = _normalize_label(vol_name)
+        disk_id = str(drv.get("disk_id") or "").strip()
+        dnum = drv.get("drive_num")
+
+        # Actively ripping on this drive (not optical-free): handled by active rip card
+        if (active_rip is not None or stage in busy_stages) and not optical_free:
+            continue
+        # Optical-free finalizing the SAME disc currently seated: active rip card handles it
+        if active_rip is not None and optical_free:
+            exp_vol = _normalize_label(str(active_rip.get("expected_volume") or ""))
+            if not vol_key or (exp_vol and exp_vol == vol_key):
+                continue
+
+        # 1. Try persisted last_scan_decisions for this exact volume/drive
+        matched_dec: Optional[dict[str, Any]] = None
+        if vol_key and vol_key in last_decisions and isinstance(last_decisions[vol_key], dict):
+            matched_dec = last_decisions[vol_key]
+        else:
+            for dec in last_decisions.values():
+                if not isinstance(dec, dict):
+                    continue
+                dec_vol_key = _normalize_label(str(dec.get("volume") or dec.get("volume_key") or ""))
+                if vol_key and dec_vol_key and dec_vol_key != vol_key:
+                    continue
+                if disk_id and dec.get("device_node") == disk_id:
+                    matched_dec = dec
+                    break
+                if dnum is not None and dec.get("drive_idx") == dnum and (not vol_key or dec_vol_key == vol_key):
+                    matched_dec = dec
+                    break
+
+        if matched_dec and matched_dec.get("action") in {"skipped", "error"}:
+            raw_r = str(matched_dec.get("reason") or "")
+            code = str(matched_dec.get("reason_code") or "")
+            stale = False
+            if code == "bad_disc_cooldown" or raw_r.startswith("bad_disc_cooldown"):
+                brec = bad_discs.get(vol_key) if vol_key else None
+                if not brec or float(brec.get("cooldown_until_ts") or 0) <= now_ts:
+                    stale = True
+            elif code in {"active_rip_same_title", "active_rip", "same_disc_finalizing", "duplicate_movie_title"} or raw_r.startswith(("active_rip", "drive_actively_ripping", "same_disc_finalizing")):
+                if not active_rips:
+                    stale = True
+            elif code == "auto_ripper_disabled" or raw_r == "auto_ripper_disabled":
+                if enabled:
+                    stale = True
+
+            if not stale:
+                if matched_dec.get("reason_label") and matched_dec.get("reason_detail"):
+                    info = {
+                        "code": code or format_skip_reason(raw_r)["code"],
+                        "label": str(matched_dec["reason_label"]),
+                        "detail": str(matched_dec["reason_detail"]),
+                        "severity": str(matched_dec.get("reason_severity") or format_skip_reason(raw_r)["severity"]),
+                        "safe_to_eject": bool(matched_dec.get("safe_to_eject", False)),
+                    }
+                else:
+                    info = format_skip_reason(
+                        raw_r,
+                        title=matched_dec.get("title"),
+                        fmt=matched_dec.get("fmt"),
+                        existing_path=matched_dec.get("existing_path"),
+                        volume_name=vol_name,
+                    )
+                _set_fields(drv, info, raw_reason=raw_r, ts=matched_dec.get("ts"))
+                continue
+
+        # 2. Live fallback checks for discs seated before latest scan (or stale cache)
+        if not enabled:
+            info = format_skip_reason("auto_ripper_disabled", volume_name=vol_name)
+            _set_fields(drv, info, raw_reason="auto_ripper_disabled")
+            continue
+
+        # Bad-disc cooldown check
+        if vol_key and vol_key in bad_discs:
+            brec = bad_discs[vol_key] or {}
+            if float(brec.get("cooldown_until_ts") or 0) > now_ts:
+                raw_r = f"bad_disc_cooldown_until:{brec.get('cooldown_until_iso')} ({brec.get('reason')})"
+                info = format_skip_reason(raw_r, title=brec.get("title"), volume_name=vol_name)
+                _set_fields(drv, info, raw_reason=raw_r, ts=brec.get("failed_at_iso"))
+                continue
+
+        # Pending confirmation check
+        if vol_key and vol_key in pending_conf:
+            prec = pending_conf[vol_key] or {}
+            sug = prec.get("suggested_title") or prec.get("fallback_title") or prec.get("title")
+            info = format_skip_reason("needs_confirmation", suggested_title=sug, volume_name=vol_name)
+            _set_fields(drv, info, raw_reason="needs_confirmation", ts=prec.get("seen_at_iso"))
+            continue
+
+        # Build lightweight metadata for active-rip & NAS duplicate checks
+        if vol_name:
+            meta = normalize_volume_metadata(
+                vol_name,
+                optical_media_type=drv.get("media_type"),
+                disk_size_bytes=drv.get("disk_size_bytes"),
+                nas_root=nas_root,
+            )
+            title_keys = title_match_keys(meta["title"])
+
+            # Active rip same title / volume conflict
+            conflict_raw: Optional[str] = None
+            for rip in active_rips:
+                rip_pid = rip.get("pid")
+                prog = rip.get("progress") or {}
+                qmeta = rip.get("queue_meta") or {}
+                rip_vol = _normalize_label(str(rip.get("expected_volume") or ""))
+                rip_label = _normalize_label(str(prog.get("disc_label") or rip.get("disc_label") or ""))
+                if vol_key and (rip_vol == vol_key or rip_label == vol_key):
+                    conflict_raw = f"active_rip_same_volume:{vol_name} pid={rip_pid}"
+                    break
+                if meta["media_type"] == "movie" and title_keys:
+                    rip_title = str(qmeta.get("title") or rip.get("queue_title") or prog.get("disc_label") or rip.get("disc_label") or "")
+                    if rip_title and (title_keys & title_match_keys(rip_title)):
+                        conflict_raw = f"active_rip_same_title:{rip_title} pid={rip_pid}"
+                        break
+            if conflict_raw:
+                info = format_skip_reason(conflict_raw, title=meta["title"], fmt=meta["disc_format"], volume_name=vol_name)
+                _set_fields(drv, info, raw_reason=conflict_raw)
+                continue
+
+            # Live NAS duplicate check
+            try:
+                dup = check_nas_duplicate(
+                    meta,
+                    nas_root=nas_root,
+                    completed_volumes=completed_vols,
+                )
+            except OSError:
+                dup = None
+            if dup:
+                raw_r = str(dup.get("reason") or "")
+                info = format_skip_reason(
+                    raw_r,
+                    title=meta["title"],
+                    fmt=meta["disc_format"],
+                    existing_path=dup.get("existing_path"),
+                    volume_name=vol_name,
+                )
+                _set_fields(drv, info, raw_reason=raw_r)
+                continue
+
+            # Completed volume check (also catches completed movies even if moved/renamed)
+            if vol_key and vol_key in completed_vols:
+                crec = completed_vols[vol_key] or {}
+                raw_r = f"volume_already_ripped:{vol_name}"
+                info = format_skip_reason(
+                    raw_r,
+                    title=crec.get("title") or meta["title"],
+                    fmt=meta["disc_format"],
+                    volume_name=vol_name,
+                )
+                _set_fields(drv, info, raw_reason=raw_r)
+                continue
+
+        if snap.get("drutil_bus_busy"):
+            info = format_skip_reason("drutil_bus_busy", volume_name=vol_name)
+            _set_fields(drv, info, raw_reason="drutil_bus_busy")
+
+    return snap
+
+
 def _default_state() -> dict[str, Any]:
     return {
         "version": STATE_VERSION,
@@ -758,6 +1378,7 @@ def _default_state() -> dict[str, Any]:
         "cleared_cooldowns": {},
         "completed_volumes": {},
         "unmatched_volumes": {},
+        "last_scan_decisions": {},
         "launched_jobs": [],
         "last_scan_iso": None,
         "history": [],
@@ -882,9 +1503,11 @@ class AutoRipper:
                 state["debounce_seconds"] = DEFAULT_DEBOUNCE_SECONDS
             state["version"] = STATE_VERSION
         state.setdefault("bad_discs", {})
+        state.setdefault("transient_backoffs", {})
         state.setdefault("cleared_cooldowns", {})
         state.setdefault("completed_volumes", {})
         state.setdefault("unmatched_volumes", {})
+        state.setdefault("last_scan_decisions", {})
         state.setdefault("launched_jobs", [])
         state.setdefault("history", [])
         return state
@@ -906,7 +1529,9 @@ class AutoRipper:
         with self._flock(self.global_lock_path, blocking=True):
             state = self.load_state()
             removed = state.get("bad_discs", {}).pop(key, None)
+            removed_tb = state.get("transient_backoffs", {}).pop(key, None)
             state.setdefault("cleared_cooldowns", {})[key] = self.now_fn()
+            removed = removed if removed is not None else removed_tb
             self.save_state(state)
             return {"ok": True, "key": key, "removed": removed is not None}
 
@@ -915,6 +1540,7 @@ class AutoRipper:
         now = self.now_fn()
         cooldown_s = float(state.get("cooldown_hours", DEFAULT_COOLDOWN_HOURS)) * 3600.0
         bad_discs: dict[str, Any] = state.setdefault("bad_discs", {})
+        transient_backoffs: dict[str, Any] = state.setdefault("transient_backoffs", {})
         cleared: dict[str, float] = state.setdefault("cleared_cooldowns", {})
         completed_vols: dict[str, Any] = state.setdefault("completed_volumes", {})
         newly_completed_matched = False
@@ -923,6 +1549,12 @@ class AutoRipper:
             rec = bad_discs.get(key) or {}
             if float(rec.get("cooldown_until_ts") or 0) <= now:
                 bad_discs.pop(key, None)
+
+        for key in list(transient_backoffs.keys()):
+            trec = transient_backoffs.get(key) or {}
+            until_ts = float(trec.get("backoff_until_ts") or 0)
+            if until_ts > 0 and (now - until_ts) > TRANSIENT_BACKOFF_STALE_SECONDS:
+                transient_backoffs.pop(key, None)
 
         for job in state.get("launched_jobs") or []:
             if job.get("outcome") not in (None, "running"):
@@ -933,6 +1565,23 @@ class AutoRipper:
             if _pid_alive(pid) and not (exit_file and exit_file.is_file()):
                 continue
             if not st_file or not st_file.is_file():
+                launched_ts = float(job.get("launched_at_ts") or job.get("started_at_ts") or 0.0)
+                if not _pid_alive(pid) and (launched_ts <= 0.0 or (now - launched_ts) > 15.0):
+                    job["outcome"] = "failed"
+                    job["outcome_reason"] = "exited_before_state_init"
+                    job["finished_at_ts"] = now
+                    early_vol = job.get("volume_name") or ""
+                    early_key = _normalize_label(early_vol)
+                    if early_key:
+                        self._record_transient_backoff(
+                            transient_backoffs,
+                            cleared,
+                            vol_key=early_key,
+                            volume_name=early_vol,
+                            reason="exited_before_state_init",
+                            failed_ts=now,
+                            event_id=f"early:{job.get('state_file') or pid}:{launched_ts}",
+                        )
                 continue
 
             outcome, reason, finished_ts, st_doc = self._classify_burndvd_state(st_file, exit_file)
@@ -945,25 +1594,54 @@ class AutoRipper:
             vol_name = job.get("volume_name") or ""
             vol_key = _normalize_label(vol_name)
             if outcome == "completed" and vol_key:
-                completed_vols[vol_key] = {
+                published_eps: set[int] = set()
+                published_season: Optional[int] = None
+                for comp_entry in (st_doc.get("completed") or []):
+                    if not isinstance(comp_entry, dict):
+                        continue
+                    for fpath in comp_entry.get("files") or []:
+                        m_ep = EPISODE_TAG_RE.search(Path(str(fpath)).name)
+                        if m_ep:
+                            s_n = int(m_ep.group(1))
+                            e_s = int(m_ep.group(2))
+                            e_e = int(m_ep.group(3)) if m_ep.group(3) else e_s
+                            if published_season is None:
+                                published_season = s_n
+                            for ep_i in range(e_s, max(e_s, e_e) + 1):
+                                published_eps.add(ep_i)
+                comp_rec: dict[str, Any] = {
                     "volume_name": vol_name,
                     "title": job.get("title"),
                     "target_root": job.get("target_root"),
                     "completed_at_ts": finished_ts,
                 }
+                if published_eps:
+                    comp_rec["episodes"] = sorted(published_eps)
+                if published_season is not None:
+                    comp_rec["season"] = published_season
+                completed_vols[vol_key] = comp_rec
                 bad_discs.pop(vol_key, None)
+                transient_backoffs.pop(vol_key, None)
                 if persist:
                     output_path = ""
                     size_gb: Optional[float] = None
                     comp_list = st_doc.get("completed") or []
-                    if comp_list and isinstance(comp_list[0], dict):
-                        files = comp_list[0].get("files") or []
-                        if files:
-                            output_path = str(files[0])
+                    total_bytes = 0
+                    got_any_size = False
+                    for comp_entry in comp_list:
+                        if not isinstance(comp_entry, dict):
+                            continue
+                        for fpath in comp_entry.get("files") or []:
+                            fpath_s = str(fpath)
+                            if not output_path:
+                                output_path = fpath_s
                             try:
-                                size_gb = Path(output_path).stat().st_size / (1024.0 ** 3)
+                                total_bytes += Path(fpath_s).stat().st_size
+                                got_any_size = True
                             except OSError:
-                                size_gb = None
+                                pass
+                    if got_any_size:
+                        size_gb = total_bytes / (1024.0 ** 3)
                     completed_iso = dt.datetime.fromtimestamp(finished_ts, tz=dt.timezone.utc).strftime(
                         "%Y-%m-%dT%H:%M:%SZ"
                     )
@@ -985,16 +1663,27 @@ class AutoRipper:
                     if job.get("tracker_tab") and job.get("tracker_row"):
                         newly_completed_matched = True
             elif outcome == "failed" and vol_key:
-                self._record_bad_disc(
-                    bad_discs,
-                    cleared,
-                    vol_key=vol_key,
-                    volume_name=vol_name,
-                    reason=reason,
-                    failed_ts=finished_ts,
-                    cooldown_s=cooldown_s,
-                    state_file=str(st_file),
-                )
+                if self._is_transient_cooldown_exempt(reason):
+                    self._record_transient_backoff(
+                        transient_backoffs,
+                        cleared,
+                        vol_key=vol_key,
+                        volume_name=vol_name,
+                        reason=reason,
+                        failed_ts=finished_ts,
+                        event_id=str(st_file),
+                    )
+                else:
+                    self._record_bad_disc(
+                        bad_discs,
+                        cleared,
+                        vol_key=vol_key,
+                        volume_name=vol_name,
+                        reason=reason,
+                        failed_ts=finished_ts,
+                        cooldown_s=cooldown_s,
+                        state_file=str(st_file),
+                    )
 
         if self.cache_dir.is_dir():
             for st_file in sorted(self.cache_dir.glob("state-*.json")):
@@ -1015,31 +1704,70 @@ class AutoRipper:
                     continue
                 vol_key = _normalize_label(vol_name)
                 if vol_key:
-                    self._record_bad_disc(
-                        bad_discs,
-                        cleared,
-                        vol_key=vol_key,
-                        volume_name=vol_name,
-                        reason=reason,
-                        failed_ts=finished_ts,
-                        cooldown_s=cooldown_s,
-                        state_file=str(st_file),
-                    )
+                    if self._is_transient_cooldown_exempt(reason):
+                        self._record_transient_backoff(
+                            transient_backoffs,
+                            cleared,
+                            vol_key=vol_key,
+                            volume_name=vol_name,
+                            reason=reason,
+                            failed_ts=finished_ts,
+                            event_id=str(st_file),
+                        )
+                    else:
+                        self._record_bad_disc(
+                            bad_discs,
+                            cleared,
+                            vol_key=vol_key,
+                            volume_name=vol_name,
+                            reason=reason,
+                            failed_ts=finished_ts,
+                            cooldown_s=cooldown_s,
+                            state_file=str(st_file),
+                        )
 
         if persist:
             self.save_state(state)
-            if newly_completed_matched and self.auto_sync_sheet_on_complete:
-                try:
-                    self.catalog.sync_sheet(dry_run=False)
-                except Exception:  # noqa: BLE001
-                    pass
+            if self.auto_sync_sheet_on_complete:
+                should_sync_sheet = newly_completed_matched
+                if not should_sync_sheet:
+                    last_attempt = float(state.get("last_sheet_sync_attempt_ts") or 0.0)
+                    backoff_s = float(getattr(self, "sheet_sync_retry_backoff_s", 300.0))
+                    if (now - last_attempt) >= backoff_s:
+                        try:
+                            ledger = self.catalog.load_ledger()
+                            has_pending = any(
+                                (not r.get("sheet_synced"))
+                                and r.get("tracker_tab")
+                                and r.get("tracker_row")
+                                for r in (ledger.get("entries") or [])
+                            )
+                        except Exception:  # noqa: BLE001
+                            has_pending = False
+                        should_sync_sheet = has_pending
+                if should_sync_sheet:
+                    state["last_sheet_sync_attempt_ts"] = now
+                    try:
+                        self.catalog.sync_sheet(dry_run=False)
+                        state.pop("last_sheet_sync_error", None)
+                    except Exception as exc:  # noqa: BLE001
+                        err_msg = f"{type(exc).__name__}: {exc}"
+                        state["last_sheet_sync_error"] = err_msg
+                        print(
+                            f"[auto_ripper] sync_sheet failed: {err_msg}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    self.save_state(state)
 
     def _classify_burndvd_state(
         self, state_file: Path, exit_file: Optional[Path]
     ) -> tuple[Optional[str], str, float, dict[str, Any]]:
         try:
             doc = json.loads(state_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None, "unreadable_state", self.now_fn(), {}
+        if not isinstance(doc, dict):
             return None, "unreadable_state", self.now_fn(), {}
 
         exit_doc: dict[str, Any] = {}
@@ -1047,16 +1775,32 @@ class AutoRipper:
         if exit_file and exit_file.is_file():
             try:
                 finished_ts = exit_file.stat().st_mtime
-                exit_doc = json.loads(exit_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                pass
+                parsed_exit = json.loads(exit_file.read_text(encoding="utf-8"))
+                if isinstance(parsed_exit, dict):
+                    exit_doc = parsed_exit
+                elif isinstance(parsed_exit, int) and not isinstance(parsed_exit, bool):
+                    exit_doc = {"exit_code": parsed_exit, "reason": ""}
+                elif isinstance(parsed_exit, str) and re.fullmatch(r"[+-]?\d+", parsed_exit.strip()):
+                    exit_doc = {"exit_code": int(parsed_exit.strip()), "reason": ""}
+                else:
+                    return None, "unreadable_exit_sentinel", finished_ts, doc
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                return None, "unreadable_exit_sentinel", finished_ts, doc
         else:
             return None, "still_running", finished_ts, doc
 
         completed = doc.get("completed") or []
         failed_finalize = doc.get("failed_finalize") or []
         retry_counts = doc.get("failure_retry_counts") or {}
-        exit_code = exit_doc.get("exit_code", 0)
+        raw_exit_code = exit_doc.get("exit_code", 0)
+        if raw_exit_code is None:
+            exit_code = 0
+        elif isinstance(raw_exit_code, int) and not isinstance(raw_exit_code, bool):
+            exit_code = raw_exit_code
+        elif isinstance(raw_exit_code, str) and re.fullmatch(r"[+-]?\d+", raw_exit_code.strip()):
+            exit_code = int(raw_exit_code.strip())
+        else:
+            return None, "unreadable_exit_sentinel", finished_ts, doc
         exit_reason = str(exit_doc.get("reason") or "")
 
         if completed and not failed_finalize and exit_code == 0:
@@ -1071,6 +1815,33 @@ class AutoRipper:
             return "failed", f"exited_without_completion:{exit_reason or 'unknown'}", finished_ts, doc
         return "completed", "completed", finished_ts, doc
 
+    @staticmethod
+    def _is_transient_cooldown_exempt(reason: str) -> bool:
+        raw = (reason or "").strip().lower()
+        if not raw:
+            return False
+        exempt_tokens = (
+            "exit_code_4",
+            "exit_code=4",
+            "drive_slot_busy",
+            "rip_refused",
+            "probe_refused",
+            "keyboard_interrupt",
+            "exited_before_state_init",
+        )
+        return any(tok in raw for tok in exempt_tokens)
+
+    @staticmethod
+    def _is_generic_cooldown_label(volume_name: str, vol_key: str) -> bool:
+        norm = re.sub(r"[^a-z0-9]+", "", (volume_name or vol_key or "").lower())
+        if not norm:
+            return True
+        if norm in GENERIC_VOLUME_LABELS:
+            return True
+        if re.fullmatch(r"(?:disc|dvd|bd|uhd|volume|untitled|track|movie|video)_?\d*", norm):
+            return True
+        return False
+
     def _record_bad_disc(
         self,
         bad_discs: dict[str, Any],
@@ -1083,6 +1854,10 @@ class AutoRipper:
         cooldown_s: float,
         state_file: str,
     ) -> None:
+        if self._is_transient_cooldown_exempt(reason):
+            return
+        if self._is_generic_cooldown_label(volume_name, vol_key):
+            return
         now = self.now_fn()
         if float(cleared.get(vol_key) or 0) >= failed_ts:
             return
@@ -1106,6 +1881,47 @@ class AutoRipper:
             ),
             "fail_count": fail_count,
             "state_files": sorted(prev_sources)[-10:],
+        }
+
+    def _record_transient_backoff(
+        self,
+        transient_backoffs: dict[str, Any],
+        cleared: dict[str, float],
+        *,
+        vol_key: str,
+        volume_name: str,
+        reason: str,
+        failed_ts: float,
+        event_id: str,
+    ) -> None:
+        if not vol_key or self._is_generic_cooldown_label(volume_name, vol_key):
+            return
+        if float(cleared.get(vol_key) or 0) >= failed_ts:
+            return
+        prev = transient_backoffs.get(vol_key) or {}
+        prev_events = set(prev.get("events") or [])
+        if event_id in prev_events:
+            return
+        prev_events.add(event_id)
+        consecutive = int(prev.get("consecutive_failures") or 0) + 1
+        step_idx = min(consecutive - 1, len(TRANSIENT_BACKOFF_STEPS_SECONDS) - 1)
+        delay_s = float(TRANSIENT_BACKOFF_STEPS_SECONDS[step_idx])
+        until_ts = failed_ts + delay_s
+        now = self.now_fn()
+        if until_ts <= now and (now - until_ts) > TRANSIENT_BACKOFF_STALE_SECONDS:
+            return
+        best_until = max(float(prev.get("backoff_until_ts") or 0), until_ts)
+        transient_backoffs[vol_key] = {
+            "volume_name": volume_name,
+            "reason": reason,
+            "failed_at_ts": max(float(prev.get("failed_at_ts") or 0), failed_ts),
+            "backoff_until_ts": best_until,
+            "backoff_until_iso": dt.datetime.fromtimestamp(best_until, tz=dt.timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
+            "consecutive_failures": consecutive,
+            "delay_seconds": delay_s,
+            "events": sorted(prev_events)[-10:],
         }
 
     def _find_active_rip_conflict(
@@ -1239,27 +2055,12 @@ class AutoRipper:
                 continue
         return eps
 
-    def _resolve_tv_disc_episode_start(
-        self,
-        *,
-        title: str,
-        season: int,
-        disc_num: Optional[int],
-        explicit_ep_start: Optional[int],
-        explicit_episode_range: bool,
-        snap: dict[str, Any],
-        launched_tv_plans: list[dict[str, Any]],
-        preview: Optional[dict[str, Any]] = None,
-        default_per_disc: int = 6,
-    ) -> int:
-        """Compute a non-overlapping TV episode_start across NAS, active rips, and dual-drive launches."""
-        if explicit_episode_range and explicit_ep_start and int(explicit_ep_start) >= 1:
-            return int(explicit_ep_start)
-
+    def _collect_active_rips_for_season(
+        self, *, title: str, season: int, snap: dict[str, Any]
+    ) -> list[dict[str, Any]]:
         target_keys = title_match_keys(title)
-        existing_eps = self._collect_existing_season_episodes(title=title, season=int(season))
-        reservations = self._read_active_tv_slot_reservations(title=title, season=int(season))
-
+        if not target_keys or season <= 0:
+            return []
         active_for_season: list[dict[str, Any]] = []
         all_active: list[dict[str, Any]] = list(snap.get("active_rips") or [])
         for d in snap.get("drives") or []:
@@ -1289,8 +2090,82 @@ class AutoRipper:
                     "pid": rip.get("pid"),
                     "disc_num": r_disc,
                     "episode_start": r_ep_start,
+                    "volume": r_vol,
                 }
             )
+        return active_for_season
+
+    def _check_same_season_earlier_disc_pending(
+        self,
+        *,
+        title: str,
+        season: int,
+        disc_num: Optional[int],
+        explicit_episode_range: bool,
+        snap: dict[str, Any],
+        launched_tv_plans: list[dict[str, Any]],
+    ) -> Optional[str]:
+        """Return a deferral reason if an earlier disc of the same show & season has not published its slot yet."""
+        if explicit_episode_range or disc_num is None or int(disc_num) <= 1:
+            return None
+        dn = int(disc_num)
+        target_keys = title_match_keys(title)
+        if not target_keys or season <= 0:
+            return None
+
+        for p in launched_tv_plans:
+            if p.get("season") != int(season) or not (target_keys & (p.get("title_keys") or set())):
+                continue
+            p_disc = p.get("disc_num")
+            if p_disc is None or int(p_disc) < dn:
+                return f"waiting_for_earlier_disc_slot:S{int(season):02d}D{p_disc or '?'}"
+
+        active_for_season = self._collect_active_rips_for_season(title=title, season=int(season), snap=snap)
+        if not active_for_season:
+            return None
+        reservations = self._read_active_tv_slot_reservations(title=title, season=int(season))
+        reserved_pids = {int(r["pid"]) for r in reservations if r.get("pid")}
+        for a in active_for_season:
+            a_disc = a.get("disc_num")
+            is_earlier = (a_disc is not None and int(a_disc) < dn) or (a_disc is None)
+            if not is_earlier:
+                continue
+            a_pid = a.get("pid")
+            try:
+                pid_i = int(a_pid) if a_pid is not None else None
+            except (TypeError, ValueError):
+                pid_i = None
+            if pid_i is None or pid_i not in reserved_pids:
+                pid_bit = f" pid={pid_i}" if pid_i is not None else ""
+                return f"waiting_for_earlier_disc_slot:S{int(season):02d}D{a_disc or '?'}{pid_bit}"
+        return None
+
+    def _resolve_tv_disc_episode_start(
+        self,
+        *,
+        title: str,
+        season: int,
+        disc_num: Optional[int],
+        explicit_ep_start: Optional[int],
+        explicit_episode_range: bool,
+        snap: dict[str, Any],
+        launched_tv_plans: list[dict[str, Any]],
+        preview: Optional[dict[str, Any]] = None,
+        default_per_disc: Optional[int] = None,
+    ) -> int:
+        """Compute a non-overlapping TV episode_start across NAS and finalized active-tv-slots reservations.
+
+        Never fabricates a hardcoded episodes-per-disc guess (such as 6) when NAS is empty and no
+        finalized slot reservation exists; returns sentinel 1 so burndvd computes the exact start
+        from the disc's real probed episode count and disc_num.
+        """
+        if explicit_episode_range and explicit_ep_start and int(explicit_ep_start) >= 1:
+            return int(explicit_ep_start)
+
+        target_keys = title_match_keys(title)
+        existing_eps = self._collect_existing_season_episodes(title=title, season=int(season))
+        reservations = self._read_active_tv_slot_reservations(title=title, season=int(season))
+        active_for_season = self._collect_active_rips_for_season(title=title, season=int(season), snap=snap)
 
         launched_for_season = [
             p
@@ -1300,18 +2175,10 @@ class AutoRipper:
 
         res_ends = [int(r["episode_end"]) for r in reservations if int(r.get("episode_end", 0)) > 0]
         res_counts = [int(r["episode_count"]) for r in reservations if int(r.get("episode_count", 0)) > 0]
-        launched_ends = [
-            int(p["estimated_end"]) for p in launched_for_season if int(p.get("estimated_end", 0)) > 0
-        ]
 
         max_existing = max(existing_eps, default=0)
         max_res_end = max(res_ends, default=0)
-        max_launched_end = max(launched_ends, default=0)
-        known_floor = max(max_existing, max_res_end, max_launched_end)
-
-        est_per_disc = res_counts[0] if res_counts else max(1, int(default_per_disc))
-        if not res_counts and max_existing > 0 and disc_num == 2 and not active_for_season and not launched_for_season:
-            est_per_disc = max_existing
+        known_floor = max(max_existing, max_res_end)
 
         if disc_num is None or int(disc_num) <= 1:
             if disc_num == 1 and 1 not in existing_eps and not any(
@@ -1323,9 +2190,6 @@ class AutoRipper:
                 if not any(
                     int(r.get("episode_start", 0)) <= prev_ep <= int(r.get("episode_end", 0))
                     for r in reservations
-                ) and not any(
-                    int(p.get("episode_start", 0)) <= prev_ep <= int(p.get("estimated_end", 0))
-                    for p in launched_for_season
                 ):
                     return prev_ep
             return known_floor + 1 if known_floor > 0 else (int(explicit_ep_start) if explicit_ep_start else 1)
@@ -1340,17 +2204,20 @@ class AutoRipper:
             for p in launched_for_season
         )
 
-        # Case 1: Earlier disc(s) already on NAS and no earlier disc is currently ripping/launching
-        if max_existing > 0 and not earlier_active and not res_ends and not launched_ends:
+        # Case 1: Earlier disc(s) already published on NAS and no earlier disc is currently ripping/launching
+        if max_existing > 0 and not earlier_active and not res_ends:
             return max_existing + 1
 
-        # Case 2: Earlier disc(s) reserved or launched in-flight (or nothing on NAS yet)
-        est_start = (dn - 1) * est_per_disc + 1
+        # Case 2: Finalized burndvd slot reservation(s) exist with real probed episode counts
         if known_floor > 0:
-            if dn == 2:
+            if dn == 2 or not res_counts:
                 return known_floor + 1
-            return max(known_floor + 1, est_start)
-        return est_start
+            probed_per_disc = res_counts[0]
+            return max(known_floor + 1, (dn - 1) * probed_per_disc + 1)
+
+        # Case 3: NAS is empty and no finalized reservation exists — return sentinel 1 so burndvd's
+        # resolve_tv_disc_episode_start computes the exact start from actual probed episode_count & disc_num.
+        return 1
 
     def _match_volume_to_drive(
         self, opt: OpticalVolumeInfo, drives: list[dict[str, Any]]
@@ -1703,6 +2570,26 @@ class AutoRipper:
                     )
                     continue
 
+                tb_rec = (state.get("transient_backoffs") or {}).get(vol_key)
+                if tb_rec and float(tb_rec.get("backoff_until_ts") or 0) > now:
+                    decisions.append(
+                        ScanDecision(
+                            target=opt.mount_path,
+                            action="skipped",
+                            reason=f"transient_retry_backoff_until:{tb_rec.get('backoff_until_iso')} ({tb_rec.get('reason')})",
+                            drive_num=dnum,
+                            disk_id=opt.disk_id,
+                            device=dev,
+                            volume_name=opt.volume_name,
+                            normalized_title=meta["title"],
+                            media_type=meta["media_type"],
+                            disc_format=meta["disc_format"],
+                            target_root=meta["target_root"],
+                            tracker_match=tracker_info,
+                        )
+                    )
+                    continue
+
                 dup = check_nas_duplicate(
                     meta,
                     nas_root=self.nas_root,
@@ -1880,11 +2767,42 @@ class AutoRipper:
                                 if not season_arg and preview_info.get("season"):
                                     season_arg = preview_info.get("season")
                                 if preview_info.get("media_type") == "tv-season" and preview_info.get("target_root"):
-                                    if not cat_match.matched:
+                                    if not cat_match.matched and not Path(target_root_arg).is_dir():
                                         target_root_arg = preview_info["target_root"]
                             except RipperError:
                                 preview_info = None
                             season_arg = int(season_arg or 1)
+                            defer_reason = self._check_same_season_earlier_disc_pending(
+                                title=title_arg,
+                                season=season_arg,
+                                disc_num=disc_num_arg,
+                                explicit_episode_range=bool(meta.get("explicit_episode_range")),
+                                snap=snap,
+                                launched_tv_plans=launched_tv_plans_this_pass,
+                            )
+                            if defer_reason:
+                                print(
+                                    f"[auto_ripper] deferring {opt.volume_name} ({title_arg} S{season_arg:02d}D{disc_num_arg}): {defer_reason}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                decisions.append(
+                                    ScanDecision(
+                                        target=opt.mount_path,
+                                        action="skipped",
+                                        reason=defer_reason,
+                                        drive_num=dnum,
+                                        disk_id=opt.disk_id,
+                                        device=dev,
+                                        volume_name=opt.volume_name,
+                                        normalized_title=title_arg,
+                                        media_type=media_type_arg,
+                                        disc_format=disc_format_arg,
+                                        target_root=target_root_arg,
+                                        tracker_match=tracker_info,
+                                    )
+                                )
+                                continue
                             ep_start_arg = self._resolve_tv_disc_episode_start(
                                 title=title_arg,
                                 season=season_arg,
@@ -1917,7 +2835,6 @@ class AutoRipper:
                                     "season": int(season_arg or 1),
                                     "disc_num": disc_num_arg,
                                     "episode_start": launched_ep_start,
-                                    "estimated_end": launched_ep_start + 5,
                                 }
                             )
 
@@ -1985,6 +2902,65 @@ class AutoRipper:
             as_of = utc_now_iso()
             if not dry_run:
                 state["last_scan_iso"] = as_of
+                mounted_optical_keys = {
+                    _normalize_label(opt.volume_name)
+                    for opt in optical_candidates
+                    if opt.volume_name
+                }
+                tb_map = state.get("transient_backoffs") or {}
+                for tb_key in list(tb_map.keys()):
+                    if tb_key not in mounted_optical_keys and float((tb_map.get(tb_key) or {}).get("backoff_until_ts") or 0) <= now:
+                        tb_map.pop(tb_key, None)
+                mounted_optical_targets = {opt.mount_path for opt in optical_candidates}
+                last_scan_decisions: dict[str, Any] = {}
+                for dec in decisions:
+                    vkey = _normalize_label(dec.volume_name or "")
+                    is_mounted_opt = (
+                        (dec.target in mounted_optical_targets)
+                        or (bool(vkey) and vkey in mounted_optical_keys)
+                    )
+                    if not is_mounted_opt:
+                        continue
+                    if dec.action == "launched":
+                        fmt_info = {
+                            "code": "rip_started",
+                            "label": "Rip started",
+                            "detail": f"Launched rip (PID {dec.pid})" if dec.pid else "Launched rip",
+                            "severity": "info",
+                            "safe_to_eject": False,
+                        }
+                    else:
+                        sug = None
+                        if isinstance(dec.tracker_match, dict):
+                            sug = dec.tracker_match.get("canonical_title")
+                        fmt_info = format_skip_reason(
+                            dec.reason,
+                            title=dec.normalized_title,
+                            fmt=dec.disc_format,
+                            existing_path=dec.existing_path,
+                            suggested_title=sug,
+                            volume_name=dec.volume_name,
+                        )
+                    key = vkey or (f"drive:{dec.drive_num}" if dec.drive_num is not None else dec.target)
+                    last_scan_decisions[key] = {
+                        "volume": dec.volume_name,
+                        "volume_key": vkey,
+                        "device_node": dec.disk_id,
+                        "drive_idx": dec.drive_num,
+                        "device": dec.device,
+                        "action": dec.action,
+                        "reason": dec.reason,
+                        "reason_code": fmt_info["code"],
+                        "reason_label": fmt_info["label"],
+                        "reason_detail": fmt_info["detail"],
+                        "reason_severity": fmt_info["severity"],
+                        "safe_to_eject": fmt_info["safe_to_eject"],
+                        "title": dec.normalized_title,
+                        "fmt": dec.disc_format,
+                        "existing_path": dec.existing_path,
+                        "ts": as_of,
+                    }
+                state["last_scan_decisions"] = last_scan_decisions
                 notable = [asdict(d) for d in decisions if d.action in {"launched", "error"} or d.drive_num is not None]
                 if notable:
                     state.setdefault("history", []).append({"at": as_of, "decisions": notable})
@@ -2122,7 +3098,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(
         prog="auto-ripper",
-        description="Zero-touch optical disc auto-ripper daemon with optional Google Sheets reference matching.",
+        description="Zero-touch optical disc auto-ripper daemon with Movie & TV Tracker reference matching.",
         parents=[common],
     )
     p.add_argument("--dry-run", action="store_true", help="Shorthand for `dry-run` subcommand")

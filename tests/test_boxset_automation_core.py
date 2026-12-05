@@ -348,11 +348,11 @@ class TestFeature3SeasonMedianDurationAnchor(unittest.TestCase):
         self.assertAlmostEqual(thr_sh, 480.0 * 0.65)
 
     def test_play_all_classified_above_185x_even_when_bytes_mismatch(self):
-        # 92m (5520s) play-all with wildly mismatched bytes + 2 real 23m eps + 12m bonus
+        # 46m (2775s, > 1.85x 1387s) 2-ep play-all with wildly mismatched bytes + 2 real 23m eps + 12m bonus
         info = {
             "cinfo": {2: "SAMPLE_ANIME_P9_D2"},
             "titles": {
-                0: {9: _hms(5520), 11: "25000000000"},  # 92m play-all, bad byte sum
+                0: {9: _hms(2775), 11: "25000000000"},  # 46m 2-ep play-all, bad byte sum
                 1: {9: _hms(1385), 11: "3000000000"},   # 23m ep
                 2: {9: _hms(1390), 11: "3000000000"},   # 23m ep
                 3: {9: _hms(720), 11: "1500000000"},    # 12m bonus
@@ -426,7 +426,7 @@ class TestFeature3SeasonMedianDurationAnchor(unittest.TestCase):
             info = {
                 "cinfo": {2: "SAMPLE_ANIME_P2_D1"},
                 "titles": {
-                    0: {9: _hms(5520), 11: "25000000000"},  # play-all (off bytes)
+                    0: {9: _hms(2775), 11: "25000000000"},  # 46m 2-ep play-all (off bytes)
                     1: {9: _hms(1385), 11: "3000000000"},
                     2: {9: _hms(1390), 11: "3000000000"},
                     3: {9: _hms(720), 11: "1500000000"},    # 12m bonus
@@ -456,7 +456,7 @@ class TestFeature3SeasonMedianDurationAnchor(unittest.TestCase):
                 seen_selectors.append(sel)
                 staging_dir = Path(cmd[-1])
                 tid = int(sel)
-                (staging_dir / f"title_t{tid:02d}.mkv").write_bytes(f"ep-{tid}".encode())
+                p_mkv = staging_dir / f"title_t{tid:02d}.mkv"; p_mkv.write_bytes(f"ep-{tid}".encode()); os.truncate(p_mkv, int(info["titles"][tid][11]))
                 return FakePopen(['MSG:5036,0,1,"Copy complete. 1 titles saved."'])
 
             def fake_ffprobe(path_str: str) -> float:
@@ -466,7 +466,7 @@ class TestFeature3SeasonMedianDurationAnchor(unittest.TestCase):
 
             with mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "staging"), \
                  mock.patch.object(burndvd.nas, "LOCAL_LOCK_BASE", root / "locks"), \
-                 mock.patch.object(ripper, "_free_gb", return_value=500.0), \
+                 mock.patch.object(ripper, "_free_gb", return_value=500.0), mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]), \
                  mock.patch.object(ripper.subprocess, "Popen", side_effect=fake_popen), \
                  mock.patch.object(selection, "ffprobe_dur_s", side_effect=fake_ffprobe), \
                  mock.patch.object(ripper, "ffprobe_dur_s", side_effect=fake_ffprobe), \
@@ -539,9 +539,9 @@ class TestFeature4SkipBadTitleExactSlots(unittest.TestCase):
                         ],
                         returncode=0,
                     )
-                (staging_dir / f"title_t{tid:02d}.mkv").write_bytes(
-                    f"episode-data-t{tid:02d}".encode()
-                )
+                p_mkv = staging_dir / f"title_t{tid:02d}.mkv"
+                p_mkv.write_bytes(f"episode-data-t{tid:02d}".encode())
+                os.truncate(p_mkv, int(info["titles"][tid][11]))
                 return FakePopen(['MSG:5036,0,1,"Copy complete. 1 titles saved."'])
 
             def fake_verify(paths: list[str]) -> tuple[bool, str]:
@@ -553,8 +553,9 @@ class TestFeature4SkipBadTitleExactSlots(unittest.TestCase):
                 os.environ, {"BURNDVD_MISSING_EPISODES_LOG": str(missing_log)}
             ), mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "staging"), \
                  mock.patch.object(burndvd.nas, "LOCAL_LOCK_BASE", root / "locks"), \
-                 mock.patch.object(ripper, "_free_gb", return_value=500.0), \
+                 mock.patch.object(ripper, "_free_gb", return_value=500.0), mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]), \
                  mock.patch.object(ripper.subprocess, "Popen", side_effect=fake_popen), \
+                 mock.patch.object(ripper, "ffprobe_dur_s", return_value=1385.0), \
                  mock.patch.object(ripper, "verify", side_effect=fake_verify), \
                  mock.patch.object(ripper, "log_final_durations"), \
                  mock.patch.object(ripper, "_alt_playlist_duplicate", return_value=False):
@@ -642,7 +643,7 @@ class TestFeature4SkipBadTitleExactSlots(unittest.TestCase):
 
             with mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "staging"), \
                  mock.patch.object(burndvd.nas, "LOCAL_LOCK_BASE", root / "locks"), \
-                 mock.patch.object(ripper, "_free_gb", return_value=500.0), \
+                 mock.patch.object(ripper, "_free_gb", return_value=500.0), mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]), \
                  mock.patch.object(ripper.subprocess, "Popen", side_effect=fake_popen), \
                  mock.patch.object(burndvd.nas, "_title_complete", return_value=False):
                 ok, reason = ripper.rip(args, item, info, title_ids, season, {}, 1)
@@ -695,7 +696,7 @@ class TestFeature4SkipBadTitleExactSlots(unittest.TestCase):
 
             with mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "staging"), \
                  mock.patch.object(burndvd.nas, "LOCAL_LOCK_BASE", root / "locks"), \
-                 mock.patch.object(ripper, "_free_gb", return_value=500.0), \
+                 mock.patch.object(ripper, "_free_gb", return_value=500.0), mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]), \
                  mock.patch.object(ripper.subprocess, "Popen", side_effect=fake_popen):
                 ok, reason = ripper.rip(args, item, info, [1, 2, 3], season, {}, 1)
 
@@ -764,7 +765,7 @@ class TestFeature4SkipBadTitleExactSlots(unittest.TestCase):
 
             with mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "staging"), \
                  mock.patch.object(burndvd.nas, "LOCAL_LOCK_BASE", root / "locks"), \
-                 mock.patch.object(ripper, "_free_gb", return_value=500.0), \
+                 mock.patch.object(ripper, "_free_gb", return_value=500.0), mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]), \
                  mock.patch.object(ripper.subprocess, "Popen", side_effect=fake_popen), \
                  mock.patch.object(burndvd.nas, "_title_complete", return_value=False):
                 ok, reason = ripper.rip(args, item, info, [1, 2, 3], season, {}, 2)

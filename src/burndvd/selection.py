@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import json
 import re
 import shutil
@@ -18,6 +19,7 @@ from burndvd.config import (
     EP_BONUS_MIN_COUNT,
     EXTRAS_MIN_DUR_S,
     FFMPEG_BIN,
+    MKVMERGE_BIN,
     LOCAL_STAGING_BASE,
     MOVIE_ALT_CUT_MIN_RATIO,
     PARALLEL_RIP_RESERVE_GB,
@@ -402,27 +404,127 @@ def episode_bonus_split(
     return eps, bonus, thr
 
 
+PLAYALL_PRIMARY_MIN_RATIO = 2.5
+
+
+def _standalone_covers_playall(
+    pa_dur: float,
+    standalone_durs: list[float],
+    *,
+    expected_disc_episodes: int | None = None,
+) -> bool:
+    """Return True only when standalone non-play-all titles genuinely cover a Play-All.
+
+    Requires at least `PLAY_ALL_MIN_PARTS` standalone episode titles (and at least
+    `expected_disc_episodes` when known) whose combined duration is at least
+    `PLAYALL_OTHER_SUM_MIN_RATIO` (75%) of the Play-All title's duration.
+    """
+    if pa_dur <= 0:
+        return False
+    if len(standalone_durs) < PLAY_ALL_MIN_PARTS:
+        return False
+    if expected_disc_episodes is not None and expected_disc_episodes > 0:
+        if len(standalone_durs) < int(expected_disc_episodes):
+            return False
+    return sum(standalone_durs) >= PLAYALL_OTHER_SUM_MIN_RATIO * float(pa_dur)
+
+
+def _primary_playall_title_id(
+    info: dict,
+    *,
+    season_median_s: float | None = None,
+    protected_ids: Iterable[int] | None = None,
+    expected_disc_episodes: int | None = None,
+    play_all: set[int] | None = None,
+) -> int | None:
+    """Return the sole primary Play-All title ID when episodes live inside one Play-All
+    title alongside only partial duplicate episodes or bonus featurettes.
+
+    Returns None when standalone episodes cover the Play-All (>=75% duration and
+    expected_disc_episodes if known), when multiple long titles compete, when a
+    contracted expected_title_ids list protects other titles, or when the long
+    title could be a 2-part extended episode (< 2.5x other episode titles / median).
+    """
+    titles = info.get("titles", {}) if isinstance(info, dict) else {}
+    if not titles:
+        return None
+    protected = set(protected_ids or ())
+    if play_all is None:
+        play_all = play_all_title_ids(
+            info,
+            season_median_s=season_median_s,
+            protected_ids=protected,
+            expected_disc_episodes=expected_disc_episodes,
+        )
+    all_durs = [
+        (tid, parse_duration(t.get(9, "0:00:00")))
+        for tid, t in titles.items()
+    ]
+    min_total = _playall_min_total_s(season_median_s)
+    longs = [
+        (tid, d)
+        for tid, d in all_durs
+        if tid not in play_all and d >= min_total
+    ]
+    if len(longs) != 1:
+        return None
+    pa_tid, pa_dur = longs[0]
+    if protected and (protected - {pa_tid}):
+        return None
+    season_bounds = (
+        _season_episode_bounds(season_median_s)
+        if (season_median_s is not None and season_median_s > 0)
+        else None
+    )
+    ep_floor = season_bounds[0] if season_bounds is not None else float(TV_MIN_DUR_S)
+    other_durs = [
+        float(d)
+        for tid, d in all_durs
+        if tid != pa_tid and tid not in play_all and d >= ep_floor
+    ]
+    if _standalone_covers_playall(
+        pa_dur, other_durs, expected_disc_episodes=expected_disc_episodes
+    ):
+        return None
+    if season_median_s is not None and season_median_s > 0:
+        if pa_dur < PLAYALL_PRIMARY_MIN_RATIO * float(season_median_s):
+            return None
+    if other_durs and pa_dur < PLAYALL_PRIMARY_MIN_RATIO * max(other_durs):
+        return None
+    return pa_tid
+
+
 def play_all_title_ids(
     info: dict,
     *,
     season_median_s: float | None = None,
     protected_ids: Iterable[int] | None = None,
+    expected_disc_episodes: int | None = None,
 ) -> set[int]:
-    """Identify titles judged to be 'play all' compilations of episode subsets.
+    """Identify titles judged to be redundant 'play all' compilations of episode subsets.
 
     Handles both single and dual equal-length play-alls by filtering eligible
     part lengths per-part (`d >= PLAY_ALL_MIN_RATIO * od`) rather than comparing
-    against `max(others)`. When `season_median_s` is provided and the disc has
-    at least one standalone episode in-band, titles exceeding
-    `1.85 * season_median_s` are also classified as play-all (never overriding
-    `protected_ids`).
+    against `max(others)`. When `season_median_s` is provided, short bonus
+    featurettes below the season episode floor are excluded from subset sums,
+    in-band episodes (`<= 1.85 * season_median_s`) are never misclassified as
+    play-alls, and titles exceeding `1.85 * season_median_s` are classified as
+    redundant play-alls ONLY when standalone in-band episodes genuinely cover
+    >= 75% of the play-all duration (and `expected_disc_episodes` when known).
+    Never overrides `protected_ids`.
     """
     protected = set(protected_ids or ())
     all_durs = [
         (tid, parse_duration(t.get(9, "0:00:00")))
         for tid, t in info["titles"].items()
     ]
-    durs = [(tid, d) for tid, d in all_durs if d >= TV_MIN_DUR_S]
+    season_bounds = (
+        _season_episode_bounds(season_median_s)
+        if (season_median_s is not None and season_median_s > 0)
+        else None
+    )
+    ep_floor = season_bounds[0] if season_bounds is not None else float(TV_MIN_DUR_S)
+    durs = [(tid, d) for tid, d in all_durs if d >= ep_floor]
     out: set[int] = set()
 
     def proper_subset_sum_matches(
@@ -447,10 +549,26 @@ def play_all_title_ids(
 
     if len(durs) >= PLAY_ALL_MIN_PARTS + 1:
         for tid, d in durs:
+            if season_bounds is not None and d <= season_bounds[2]:
+                # Never brand an in-band single-episode duration as a play-all
+                # compilation of shorter titles.
+                continue
             others = [od for otid, od in durs if otid != tid]
             eligible = [od for od in others if d >= PLAY_ALL_MIN_RATIO * od]
             if len(eligible) < PLAY_ALL_MIN_PARTS:
                 continue
+            if expected_disc_episodes is not None and expected_disc_episodes > 0:
+                durs_tids = {otid for otid, _ in durs}
+                extra_protected = sum(
+                    1
+                    for ptid in protected
+                    if ptid != tid and ptid not in durs_tids and ptid in info["titles"]
+                )
+                if (
+                    d >= _playall_min_total_s(season_median_s)
+                    and (len(eligible) + extra_protected) < int(expected_disc_episodes)
+                ):
+                    continue
             s_all = sum(eligible)
             if s_all > 0 and abs(d - s_all) / s_all <= PLAY_ALL_SUM_TOL:
                 out.add(tid)
@@ -458,13 +576,20 @@ def play_all_title_ids(
             if proper_subset_sum_matches(d, eligible, min_parts=3):
                 out.add(tid)
 
-    if season_median_s is not None and season_median_s > 0:
-        low, high, playall_thr = _season_episode_bounds(season_median_s)
-        has_in_band = any(low <= d <= high for _, d in all_durs)
-        if has_in_band:
-            for tid, d in all_durs:
-                if d > playall_thr:
-                    out.add(tid)
+    if season_bounds is not None:
+        low, high, playall_thr = season_bounds
+        in_band_durs = [
+            float(d)
+            for tid, d in all_durs
+            if tid not in out and low <= d <= high
+        ]
+        for tid, d in all_durs:
+            if d > playall_thr and _standalone_covers_playall(
+                d,
+                in_band_durs,
+                expected_disc_episodes=expected_disc_episodes,
+            ):
+                out.add(tid)
 
     if protected:
         out.difference_update(protected)
@@ -520,9 +645,22 @@ def select_titles(
         return [longest_tid]
 
     protected = set(item.expected_title_ids or ())
+    expected_eps = item.expected_disc_episodes or None
     play_all = play_all_title_ids(
-        info, season_median_s=season_median_s, protected_ids=protected
+        info,
+        season_median_s=season_median_s,
+        protected_ids=protected,
+        expected_disc_episodes=expected_eps,
     )
+    primary_pa = _primary_playall_title_id(
+        info,
+        season_median_s=season_median_s,
+        protected_ids=protected,
+        expected_disc_episodes=expected_eps,
+        play_all=play_all,
+    )
+    if primary_pa is not None:
+        return sorted({primary_pa} | (protected & set(info["titles"].keys())))
     min_dur: float = float(TV_MIN_DUR_S)
     if season_median_s is not None and 0 < season_median_s < TV_MIN_DUR_S:
         min_dur = _season_episode_bounds(season_median_s)[0]
@@ -550,14 +688,27 @@ def log_title_audit(
 ) -> None:
     """Log the disc's full title table and keep/skip rationale to console and state log."""
     chosen = set(title_ids)
+    expected_eps = item.expected_disc_episodes or None
     play_all = (
         play_all_title_ids(
             info,
             season_median_s=season_median_s,
             protected_ids=item.expected_title_ids,
+            expected_disc_episodes=expected_eps,
         )
         if item.type not in ("movie", "double-feature")
         else set()
+    )
+    primary_pa = (
+        _primary_playall_title_id(
+            info,
+            season_median_s=season_median_s,
+            protected_ids=item.expected_title_ids,
+            expected_disc_episodes=expected_eps,
+            play_all=play_all,
+        )
+        if item.type not in ("movie", "double-feature")
+        else None
     )
     bonus_gate: set[int] = set()
     if item.type not in ("movie", "double-feature"):
@@ -589,6 +740,8 @@ def log_title_audit(
             reason = "KEEP"
         elif item.type == "movie":
             reason = "skip (not longest title)"
+        elif primary_pa is not None and tid != primary_pa:
+            reason = f"skip (superseded by primary play-all t{primary_pa:02d})"
         elif tid in bonus_gate:
             reason = "skip (short vs disc median -> Extras)"
         elif tid in play_all:
@@ -684,8 +837,12 @@ def planned_rip_selectors(
     titles = info.get("titles", {}) if isinstance(info, dict) else {}
     if item.type == "tv-season" and titles:
         protected_tids = set(item.expected_title_ids or ())
+        expected_eps = item.expected_disc_episodes or None
         play_all = play_all_title_ids(
-            info, season_median_s=season_median_s, protected_ids=protected_tids
+            info,
+            season_median_s=season_median_s,
+            protected_ids=protected_tids,
+            expected_disc_episodes=expected_eps,
         )
         skippable: set[int] = set()
         season_bounds = (
@@ -704,14 +861,15 @@ def planned_rip_selectors(
                 if tid not in play_all
                 and parse_duration(title.get(9, "0:00:00")) >= TV_MIN_DUR_S
             ]
-            has_in_band_ep = False
+            in_band_durs: list[float] = []
             if season_bounds is not None:
                 low_s, high_s, _pa_s = season_bounds
-                has_in_band_ep = any(
-                    low_s <= parse_duration(title.get(9, "0:00:00")) <= high_s
+                in_band_durs = [
+                    float(parse_duration(title.get(9, "0:00:00")))
                     for tid, title in titles.items()
                     if tid not in play_all
-                )
+                    and low_s <= parse_duration(title.get(9, "0:00:00")) <= high_s
+                ]
             for pa_tid in play_all:
                 if pa_tid in protected_tids:
                     continue
@@ -721,14 +879,41 @@ def planned_rip_selectors(
                 if _play_all_structurally_corroborated(
                     pa_dur, pa_bytes, non_play_all_eps
                 ):
-                    skippable.add(pa_tid)
+                    non_pa_tids = {tid for tid, _, _ in non_play_all_eps}
+                    covered_durs = [float(d) for _, d, _ in non_play_all_eps] + [
+                        float(parse_duration((titles.get(ptid) or {}).get(9, "0:00:00")))
+                        for ptid in protected_tids
+                        if ptid not in play_all
+                        and ptid not in non_pa_tids
+                        and ptid in titles
+                    ]
+                    if _standalone_covers_playall(
+                        pa_dur,
+                        covered_durs,
+                        expected_disc_episodes=expected_eps,
+                    ):
+                        skippable.add(pa_tid)
                 elif (
                     season_bounds is not None
-                    and has_in_band_ep
                     and pa_dur > season_bounds[2]
+                    and _standalone_covers_playall(
+                        pa_dur,
+                        in_band_durs,
+                        expected_disc_episodes=expected_eps,
+                    )
                 ):
                     skippable.add(pa_tid)
+        primary_pa = _primary_playall_title_id(
+            info,
+            season_median_s=season_median_s,
+            protected_ids=protected_tids,
+            expected_disc_episodes=expected_eps,
+            play_all=play_all,
+        )
         if skip_extras:
+            if primary_pa is not None:
+                keep_ids = sorted({primary_pa} | (protected_tids & set(titles.keys())))
+                return [str(tid) for tid in keep_ids], skippable
             ep_floor = (
                 season_bounds[0] if season_bounds is not None else float(TV_MIN_DUR_S)
             )
@@ -799,24 +984,36 @@ def staging_space_requirement(
 
     will_split_playall = False
     if item.type == "tv-season" and split_playall:
+        min_total = _playall_min_total_s(season_median_s)
         longs = [
-            tid
+            (
+                tid,
+                parse_duration(
+                    (titles.get(tid, titles.get(str(tid))) or {}).get(9, "0:00:00")
+                ),
+            )
             for tid in written_ids
             if parse_duration(
                 (titles.get(tid, titles.get(str(tid))) or {}).get(9, "0:00:00")
             )
-            >= PLAYALL_MIN_TOTAL_S
+            >= min_total
         ]
-        others = [
-            tid
-            for tid in written_ids
-            if tid not in longs
-            and parse_duration(
-                (titles.get(tid, titles.get(str(tid))) or {}).get(9, "0:00:00")
-            )
-            >= TV_MIN_DUR_S
-        ]
-        will_split_playall = len(longs) == 1 and len(others) < PLAY_ALL_MIN_PARTS
+        if len(longs) == 1:
+            long_tid, long_dur = longs[0]
+            other_durs = [
+                float(
+                    parse_duration(
+                        (titles.get(tid, titles.get(str(tid))) or {}).get(9, "0:00:00")
+                    )
+                )
+                for tid in written_ids
+                if tid != long_tid
+                and parse_duration(
+                    (titles.get(tid, titles.get(str(tid))) or {}).get(9, "0:00:00")
+                )
+                >= TV_MIN_DUR_S
+            ]
+            will_split_playall = not _others_account_for_playall(other_durs, long_dur)
 
     selected_gb = selected_bytes / 1e9
     growth = (
@@ -1011,19 +1208,34 @@ def _intra_episode_shape_ratio(marks: list[float], stride: int) -> float:
 PLAYALL_VAR_SPREAD_TOL_S = 180.0
 PLAYALL_VAR_MAX_CH_DIFF = 2
 PLAYALL_TRAILING_CELL_MAX_S = 30.0
+PLAYALL_OTHER_SUM_MIN_RATIO = 0.75
+PLAYALL_MEDIAN_TOL_RATIO = 0.15
 
 
-def _playall_variable_chapter_plan(marks: list[float], total: float):
-    """Find uneven-chapter episode boundaries (e.g. 7/6/7/7 chapters) via exact DP.
+def _find_mkvmerge_bin() -> str | None:
+    """Locate an executable mkvmerge binary for lossless chapter splitting."""
+    candidates = [
+        MKVMERGE_BIN,
+        shutil.which("mkvmerge"),
+        "/opt/homebrew/bin/mkvmerge",
+        "/usr/local/bin/mkvmerge",
+    ]
+    for cand in candidates:
+        if not cand:
+            continue
+        resolved = shutil.which(str(cand)) if "/" not in str(cand) else str(cand)
+        if resolved and Path(resolved).is_file():
+            return resolved
+    return None
 
-    Fail-closed: requires >=2 chapters per episode, chapter-count spread <=2 across
-    episodes, median intra-episode chapter shape ratio >= PLAYALL_MIN_SHAPE_RATIO,
-    every episode within [PLAYALL_EP_MIN_S, PLAYALL_EP_MAX_S], and tight episode
-    length spread (<= min(PLAYALL_SPREAD_TOL_S, PLAYALL_VAR_SPREAD_TOL_S)).
-    Returns `(spread, 0, edges, lens)` or `None`.
-    """
-    if total < PLAYALL_MIN_TOTAL_S or len(marks) < 4:
-        return None
+
+def _playall_min_total_s(season_median_s: float | None = None) -> float:
+    if season_median_s is not None and season_median_s > 0:
+        return min(float(PLAYALL_MIN_TOTAL_S), max(40.0 * 60.0, 2.2 * float(season_median_s)))
+    return float(PLAYALL_MIN_TOTAL_S)
+
+
+def _clean_chapter_marks(marks: list[float], total: float) -> list[float]:
     clean: list[float] = []
     for raw in sorted(float(x) for x in marks):
         if raw < 0.0 or raw >= total - PLAYALL_TRAILING_CELL_MAX_S:
@@ -1031,16 +1243,78 @@ def _playall_variable_chapter_plan(marks: list[float], total: float):
         if not clean or raw - clean[-1] > 1.0:
             clean.append(raw)
     if not clean:
-        return None
+        return []
     if clean[0] > 1.0:
         clean.insert(0, 0.0)
     else:
         clean[0] = 0.0
+    return clean
+
+
+def _matches_season_median(lens: list[float], season_median_s: float | None) -> bool:
+    if season_median_s is None or season_median_s <= 0 or not lens:
+        return False
+    med = float(season_median_s)
+    return all(abs(seg - med) / med <= PLAYALL_MEDIAN_TOL_RATIO for seg in lens)
+
+
+def _others_account_for_playall(other_durs: list[float], total: float) -> bool:
+    """Return True only if separate episode titles already cover the Play-All duration.
+
+    Bonus featurettes or partial titles (e.g. 2x23m + 2x12m = 70m alongside a 183m
+    8-episode Play-All Blu-ray) do NOT sum to the Play-All and must not block splitting.
+    """
+    if len(other_durs) < PLAY_ALL_MIN_PARTS or total <= 0:
+        return False
+    return sum(other_durs) >= PLAYALL_OTHER_SUM_MIN_RATIO * total
+
+
+def _plan_split_chapter_numbers(
+    raw_marks: list[float], edges: list[float]
+) -> list[int] | None:
+    """Map internal split boundary timestamps (`edges[1:-1]`) to 1-based chapter indices."""
+    if len(edges) < 3 or len(raw_marks) < 2:
+        return None
+    split_chapters: list[int] = []
+    for edge in edges[1:-1]:
+        best_idx = min(range(len(raw_marks)), key=lambda idx: abs(float(raw_marks[idx]) - edge))
+        if abs(float(raw_marks[best_idx]) - edge) > 1.5:
+            return None
+        chap_num = best_idx + 1  # mkvmerge chapters are 1-based
+        if chap_num < 2 or chap_num > len(raw_marks):
+            return None
+        if split_chapters and chap_num <= split_chapters[-1]:
+            return None
+        split_chapters.append(chap_num)
+    return split_chapters if len(split_chapters) == len(edges) - 2 else None
+
+
+def _playall_variable_chapter_plan(
+    marks: list[float],
+    total: float,
+    *,
+    expected_episodes: int | None = None,
+    season_median_s: float | None = None,
+):
+    """Find uneven-chapter episode boundaries (e.g. 7/6/7/7 chapters) via exact DP.
+
+    Fail-closed: requires >=2 chapters per episode, chapter-count spread <=2 across
+    episodes, median intra-episode chapter shape ratio >= PLAYALL_MIN_SHAPE_RATIO
+    (unless explicitly anchored by expected_episodes or season_median_s),
+    every episode within [PLAYALL_EP_MIN_S, PLAYALL_EP_MAX_S], and tight episode
+    length spread (<= min(PLAYALL_SPREAD_TOL_S, PLAYALL_VAR_SPREAD_TOL_S)).
+    Returns `(spread, 0, edges, lens)` or `None`.
+    """
+    if total < _playall_min_total_s(season_median_s) or len(marks) < 4:
+        return None
+    clean = _clean_chapter_marks(marks, total)
+    if not clean:
+        return None
     pts = clean + [float(total)]
     k = len(pts) - 1  # number of chapters
     max_eps = min(12, int(total // PLAYALL_EP_MIN_S))
     spread_limit = min(PLAYALL_SPREAD_TOL_S, PLAYALL_VAR_SPREAD_TOL_S)
-    best = None  # (spread, sse, edges, lens)
+    best = None  # (exp_rank, spread, sse, edges, lens)
 
     for n in range(2, max_eps + 1):
         target = total / n
@@ -1100,40 +1374,97 @@ def _playall_variable_chapter_plan(marks: list[float], total: float):
         if spread > spread_limit:
             continue
 
-        # Require authentic non-uniform intra-episode chapter rhythm (e.g. OP/ED/acts)
-        ratios: list[float] = []
-        for i in range(n):
-            seg_marks = pts[idxs[i] : idxs[i + 1] + 1]
-            gaps = [
-                seg_marks[j + 1] - seg_marks[j]
-                for j in range(len(seg_marks) - 1)
-                if seg_marks[j + 1] - seg_marks[j] > 0
-            ]
-            if len(gaps) >= 2:
-                ratios.append(max(gaps) / min(gaps))
-        if len(ratios) < n:
-            continue
-        ratios.sort()
-        if ratios[len(ratios) // 2] < PLAYALL_MIN_SHAPE_RATIO:
-            continue
+        anchored = (
+            (expected_episodes is not None and n == int(expected_episodes))
+            or _matches_season_median(lens, season_median_s)
+        )
+        if not anchored:
+            # Require authentic non-uniform intra-episode chapter rhythm (e.g. OP/ED/acts)
+            ratios: list[float] = []
+            for i in range(n):
+                seg_marks = pts[idxs[i] : idxs[i + 1] + 1]
+                gaps = [
+                    seg_marks[j + 1] - seg_marks[j]
+                    for j in range(len(seg_marks) - 1)
+                    if seg_marks[j + 1] - seg_marks[j] > 0
+                ]
+                if len(gaps) >= 2:
+                    ratios.append(max(gaps) / min(gaps))
+            if len(ratios) < n:
+                continue
+            ratios.sort()
+            if ratios[len(ratios) // 2] < PLAYALL_MIN_SHAPE_RATIO:
+                continue
 
         sse = dp[n][k][0]
-        cand = (spread, sse, edges, lens)
-        if best is None or (cand[0], cand[1]) < (best[0], best[1]):
+        exp_rank = 0 if (expected_episodes is not None and n == int(expected_episodes)) else 1
+        cand = (exp_rank, spread, sse, edges, lens)
+        if best is None or cand[:3] < best[:3]:
             best = cand
 
     if best is None:
         return None
-    spread, _sse, edges, lens = best
+    _exp_rank, spread, _sse, edges, lens = best
     return (spread, 0, edges, lens)
 
 
-def _playall_plan(marks: list[float], total: float):
-    best = None
+def _playall_single_chapter_plan(
+    marks: list[float],
+    total: float,
+    *,
+    expected_episodes: int | None = None,
+    season_median_s: float | None = None,
+):
+    """Handle TV Blu-rays authored with exactly 1 chapter mark per episode (`stride == 1`).
+
+    Fail-closed: requires 2..12 clean chapters, every chapter within
+    [PLAYALL_EP_MIN_S, PLAYALL_EP_MAX_S], tight spread (<= PLAYALL_VAR_SPREAD_TOL_S),
+    AND either explicit anchoring (`expected_episodes` or `season_median_s`) or >=3
+    chapters tightly matching standard anime (~18-28m) or drama (~38-62m) cadence.
+    """
+    if total < _playall_min_total_s(season_median_s) or len(marks) < 2:
+        return None
+    clean = _clean_chapter_marks(marks, total)
+    if len(clean) < 2:
+        return None
+    pts = clean + [float(total)]
+    k = len(pts) - 1
+    if k < 2 or k > 12:
+        return None
+    lens = [pts[i + 1] - pts[i] for i in range(k)]
+    if min(lens) < PLAYALL_EP_MIN_S or max(lens) > PLAYALL_EP_MAX_S:
+        return None
+    spread = max(lens) - min(lens)
+    if spread > PLAYALL_VAR_SPREAD_TOL_S:
+        return None
+
+    med = sorted(lens)[k // 2]
+    anchored = (
+        (expected_episodes is not None and k == int(expected_episodes))
+        or _matches_season_median(lens, season_median_s)
+    )
+    tv_cadence = (
+        k >= 3
+        and spread <= 120.0
+        and ((18 * 60 <= med <= 28 * 60) or (38 * 60 <= med <= 62 * 60))
+    )
+    if not (anchored or tv_cadence):
+        return None
+    return (spread, 1, pts, lens)
+
+
+def _playall_plan(
+    marks: list[float],
+    total: float,
+    *,
+    expected_episodes: int | None = None,
+    season_median_s: float | None = None,
+):
+    if total < _playall_min_total_s(season_median_s):
+        return None
+    best = None  # (exp_rank, spread, stride, edges, lens)
     for stride in range(2, PLAYALL_MAX_STRIDE + 1):
         if (len(marks) - 1) % stride and len(marks) % stride:
-            continue
-        if _intra_episode_shape_ratio(marks, stride) < PLAYALL_MIN_SHAPE_RATIO:
             continue
         edges = [marks[i] for i in range(0, len(marks), stride)]
         if total - edges[-1] >= PLAYALL_EP_MIN_S:
@@ -1148,11 +1479,35 @@ def _playall_plan(marks: list[float], total: float):
         spread = max(lens) - min(lens)
         if spread > PLAYALL_SPREAD_TOL_S:
             continue
-        if best is None or spread < best[0]:
-            best = (spread, stride, edges, lens)
+        anchored = (
+            (expected_episodes is not None and len(lens) == int(expected_episodes))
+            or _matches_season_median(lens, season_median_s)
+        )
+        if not anchored and _intra_episode_shape_ratio(marks, stride) < PLAYALL_MIN_SHAPE_RATIO:
+            continue
+        exp_rank = (
+            0 if (expected_episodes is not None and len(lens) == int(expected_episodes)) else 1
+        )
+        cand = (exp_rank, spread, stride, edges, lens)
+        if best is None or cand[:2] < best[:2]:
+            best = cand
     if best is not None:
-        return best
-    return _playall_variable_chapter_plan(marks, total)
+        _exp_rank, spread, stride, edges, lens = best
+        return (spread, stride, edges, lens)
+    var_plan = _playall_variable_chapter_plan(
+        marks,
+        total,
+        expected_episodes=expected_episodes,
+        season_median_s=season_median_s,
+    )
+    if var_plan is not None:
+        return var_plan
+    return _playall_single_chapter_plan(
+        marks,
+        total,
+        expected_episodes=expected_episodes,
+        season_median_s=season_median_s,
+    )
 
 
 def estimate_playall_episode_count(
@@ -1161,13 +1516,14 @@ def estimate_playall_episode_count(
     *,
     info: dict | None = None,
     season_median_s: float | None = None,
+    expected_episodes: int | None = None,
 ) -> int:
     """Estimate the episode count a chaptered play-all rip will split into.
 
     Uses only fast local metadata (`ffprobe` duration + chapter marks via
     `_playall_plan`, with a `season_median_s` duration fallback) and never
-    touches the optical drive or invokes `ffmpeg` stream splitting. Returns 0
-    when the disc is not a splittable play-all-only candidate.
+    touches the optical drive or invokes `mkvmerge`/`ffmpeg` stream splitting.
+    Returns 0 when the disc is not a splittable play-all-only candidate.
     """
     if getattr(args, "no_split_playall", False) or not rips:
         return 0
@@ -1184,17 +1540,23 @@ def estimate_playall_episode_count(
                 return float(parse_duration(tmeta.get(9, "0:00:00")))
         return 0.0
 
+    min_total = _playall_min_total_s(season_median_s)
     durs = [(p, _dur_s(p)) for p in rips]
-    longs = [(p, d) for p, d in durs if d >= PLAYALL_MIN_TOTAL_S]
+    longs = [(p, d) for p, d in durs if d >= min_total]
     if len(longs) != 1:
         return 0
     src, total = longs[0]
-    others = [p for p, d in durs if p is not src and d >= TV_MIN_DUR_S]
-    if len(others) >= PLAY_ALL_MIN_PARTS:
+    other_durs = [d for p, d in durs if p is not src and d >= TV_MIN_DUR_S]
+    if _others_account_for_playall(other_durs, total):
         return 0
     marks = chapter_marks_s(str(src))
-    if len(marks) >= 3:
-        plan = _playall_plan(marks, total)
+    if len(marks) >= 2:
+        plan = _playall_plan(
+            marks,
+            total,
+            expected_episodes=expected_episodes,
+            season_median_s=season_median_s,
+        )
         if plan is not None:
             _spread, _stride, _edges, lens = plan
             return len(lens)
@@ -1205,45 +1567,193 @@ def estimate_playall_episode_count(
     return 0
 
 
-def split_chaptered_playall(args, rips: list[Path], staging: Path) -> list[Path]:
-    """Expand a lone chaptered play-all title into individual episode MKVs in staging."""
+def _probe_split_has_video(path: Path) -> bool:
+    """Verify a split MKV contains at least one intact video stream."""
+    try:
+        r = subprocess.run(
+            [
+                _ff("ffprobe"),
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return r.returncode == 0 and "video" in (r.stdout or "").lower()
+    except Exception:
+        return False
+
+
+def _verify_split_mkv(path: Path, expected_dur_s: float) -> tuple[bool, float, str]:
+    """Verify a single split MKV exists, is non-empty, matches duration, and has video."""
+    if not path.is_file():
+        return False, 0.0, "missing output file"
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        return False, 0.0, f"stat failed: {exc}"
+    if size <= 0:
+        return False, 0.0, "empty output file (0 bytes)"
+    got = float(ffprobe_dur_s(str(path)) or 0.0)
+    tol = max(5.0, 0.03 * float(expected_dur_s))
+    if got <= 0.0 or abs(got - expected_dur_s) > tol:
+        return False, got, f"duration {got:.1f}s != expected {expected_dur_s:.1f}s (tol {tol:.1f}s)"
+    if not _probe_split_has_video(path):
+        return False, got, "no video stream detected by ffprobe"
+    return True, got, ""
+
+
+def _split_via_mkvmerge(
+    src: Path,
+    split_chapters: list[int],
+    lens: list[float],
+    staging: Path,
+    mkvmerge_bin: str,
+) -> tuple[list[Path] | None, str | None]:
+    """Losslessly split a Play-All MKV in one pass with `mkvmerge --split chapters:...`.
+
+    Preserves all video, audio, subtitle tracks, and per-episode chapter markers.
+    All output parts are written to a staging subdirectory and verified BEFORE being
+    promoted into `staging`. The original `src` is never modified or deleted here.
+    """
+    n = len(lens)
+    tmp_dir = staging / f".playall_split_{src.stem}"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    out_template = tmp_dir / f"{src.stem}_part.mkv"
+    chap_spec = ",".join(str(c) for c in split_chapters)
+    cmd = [
+        mkvmerge_bin,
+        "--split",
+        f"chapters:{chap_spec}",
+        "-o",
+        str(out_template),
+        str(src),
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    except subprocess.TimeoutExpired:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return None, "mkvmerge split timed out after 1800s"
+    if r.returncode >= 2:
+        err = (r.stderr or r.stdout or f"mkvmerge exited {r.returncode}").strip()[:240]
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return None, f"mkvmerge rc={r.returncode}: {err}"
+
+    parts = sorted(tmp_dir.glob(f"{glob.escape(src.stem)}_part*.mkv"))
+    if len(parts) != n:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return None, f"expected {n} split MKVs, mkvmerge produced {len(parts)}"
+
+    verified: list[tuple[Path, float]] = []
+    for i, part in enumerate(parts):
+        ok, got, reason = _verify_split_mkv(part, lens[i])
+        if not ok:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return None, f"part {i + 1}/{n} failed verification ({reason})"
+        verified.append((part, got))
+
+    promoted: list[Path] = []
+    try:
+        for i, (part, got) in enumerate(verified):
+            dst = staging / f"{src.stem}_split_t{900 + i:03d}.mkv"
+            if dst.exists():
+                dst.unlink()
+            part.rename(dst)
+            promoted.append(dst)
+            print(
+                f"{C.D}    part {i+1}/{n}  {got/60:5.2f}m  "
+                f"{dst.stat().st_size/2**30:.2f} GB (mkvmerge){C.R}",
+                flush=True,
+            )
+    except OSError as exc:
+        for p in promoted:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return None, f"failed promoting verified split files: {exc}"
+
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    return promoted, None
+
+
+def split_chaptered_playall(
+    args,
+    rips: list[Path],
+    staging: Path,
+    *,
+    expected_episodes: int | None = None,
+    season_median_s: float | None = None,
+) -> list[Path]:
+    """Expand a chaptered TV Play-All title into individual episode MKVs in staging.
+
+    Uses single-pass lossless `mkvmerge --split chapters:...` (preserving all video,
+    audio, subtitle tracks, and per-episode chapter markers) when available, with full
+    per-file verification before committing and safe fallback leaving the original intact.
+    """
     if getattr(args, "no_split_playall", False) or not rips:
         return rips
-    longs = [p for p in rips if ffprobe_dur_s(str(p)) >= PLAYALL_MIN_TOTAL_S]
+    if expected_episodes is None:
+        expected_episodes = getattr(args, "_playall_expected_episodes", None)
+    if season_median_s is None:
+        season_median_s = getattr(args, "_playall_season_median_s", None)
+
+    min_total = _playall_min_total_s(season_median_s)
+    durs = [(p, float(ffprobe_dur_s(str(p)) or 0.0)) for p in rips]
+    longs = [(p, d) for p, d in durs if d >= min_total]
     if len(longs) != 1:
         return rips
-    src = longs[0]
-    others = [
-        q for q in rips if q is not src and ffprobe_dur_s(str(q)) >= TV_MIN_DUR_S
-    ]
-    if len(others) >= PLAY_ALL_MIN_PARTS:
+    src, total = longs[0]
+    other_durs = [d for q, d in durs if q is not src and d >= TV_MIN_DUR_S]
+    if _others_account_for_playall(other_durs, total):
         print(
-            f"{C.YLW}  Play-all present, but the disc already carries {len(others)} "
-            f"episode-length titles — leaving the blob whole (it is excluded from "
-            f"numbering by the play-all detector, not split).{C.R}",
+            f"{C.YLW}  Play-all present, but the disc already carries {len(other_durs)} "
+            f"episode-length titles covering {sum(other_durs)/60:.1f}m — leaving the blob "
+            f"whole (excluded from numbering by the play-all detector, not split).{C.R}",
             flush=True,
         )
         return rips
-    total = ffprobe_dur_s(str(src))
     marks = chapter_marks_s(str(src))
-    if len(marks) < 3:
+    if len(marks) < 2:
         print(
             f"{C.YLW}  Single {fmt_dur(total)} title with no chapter marks — "
             f"leaving as one file.{C.R}",
             flush=True,
         )
         return rips
-    plan = _playall_plan(marks, total)
+    plan = _playall_plan(
+        marks,
+        total,
+        expected_episodes=expected_episodes,
+        season_median_s=season_median_s,
+    )
     if plan is None:
         print(
             f"{C.YLW}  Single {fmt_dur(total)} title, {len(marks)} chapters, but no "
-            f"stride cuts it into even episodes — leaving as one file.{C.R}",
+            f"chapter grouping cuts it into even episodes — leaving as one file.{C.R}",
             flush=True,
         )
         return rips
     spread, stride, edges, lens = plan
     n = len(lens)
-    stride_desc = f"every {stride}th mark" if stride > 0 else "variable chapter marks"
+    if stride == 1:
+        stride_desc = "1 chapter per episode"
+    elif stride > 0:
+        stride_desc = f"every {stride}th mark"
+    else:
+        stride_desc = "variable chapter marks"
     print(
         f"{C.B}  Play-all detected: {fmt_dur(total)}, {len(marks)} chapters → "
         f"{n} episodes at {stride_desc} "
@@ -1251,6 +1761,28 @@ def split_chaptered_playall(args, rips: list[Path], staging: Path) -> list[Path]
         flush=True,
     )
 
+    mkvmerge_bin = _find_mkvmerge_bin()
+    split_chapters = _plan_split_chapter_numbers(marks, edges)
+    if mkvmerge_bin and split_chapters:
+        promoted, err = _split_via_mkvmerge(src, split_chapters, lens, staging, mkvmerge_bin)
+        if promoted is not None:
+            chap_spec = ",".join(str(c) for c in split_chapters)
+            stride_log = f"stride {stride}" if stride > 0 else "variable chapters"
+            append_log(
+                args,
+                f"PLAYALL_SPLIT {src.name} → {n} episodes "
+                f"({stride_log}, mkvmerge chapters:{chap_spec})",
+            )
+            return [q for p in rips for q in (promoted if p == src else [p])]
+        print(
+            f"{C.RED}  mkvmerge chapter split failed ({err}) — "
+            f"keeping original single file intact.{C.R}",
+            flush=True,
+        )
+        append_log(args, f"PLAYALL_SPLIT_FAIL {src.name} mkvmerge ({err})")
+        return rips
+
+    # Fallback when mkvmerge is unavailable on the host: ffmpeg stream copy
     out: list[Path] = []
     for i in range(n):
         dst = staging / f"{src.stem}_split_t{900 + i:03d}.mkv"
@@ -1303,3 +1835,273 @@ def split_chaptered_playall(args, rips: list[Path], staging: Path) -> list[Path]
     stride_log = f"stride {stride}" if stride > 0 else "variable chapters"
     append_log(args, f"PLAYALL_SPLIT {src.name} → {n} episodes ({stride_log})")
     return [q for p in rips for q in (out if p == src else [p])]
+
+
+# --- Bug #4: Multi-episode TV disc guard for movie items ---
+
+MOVIE_TV_EP_MIN_S = 900    # 15 min
+MOVIE_TV_EP_MAX_S = 4200   # 70 min
+MOVIE_TV_FEATURE_MIN_S = 4500  # 75 min
+MOVIE_TV_CLUSTER_TOL = 0.25
+_MOVIE_TV_LABEL_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])"
+    r"(?:DISC[\s._-]*\d+|D\d+|SEASON(?:[\s._-]*\d+)?|S\d{1,2}(?:[\s._-]*D\d+)?)"
+    r"(?:$|[^A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _largest_duration_cluster(durs: list[int], tol: float = MOVIE_TV_CLUSTER_TOL) -> list[int]:
+    """Return the largest subset of `durs` tightly clustered within `+/- tol` of its median."""
+    if not durs:
+        return []
+    s = sorted(durs)
+    best: list[int] = []
+    n = len(s)
+    for i in range(n):
+        for j in range(i, n):
+            sub = s[i : j + 1]
+            if len(sub) <= len(best):
+                continue
+            med = _median(sub)
+            if med > 0 and all(abs(d - med) <= tol * med for d in sub):
+                best = sub
+    return best
+
+
+def movie_multi_episode_guard_error(
+    info: dict,
+    *,
+    label: str | None = None,
+) -> str | None:
+    """Return a refusal reason if a disc queued as `movie` clearly looks like a TV disc.
+
+    Fails closed when:
+      - No standalone feature-length movie (>75 min, non-play-all) is present, AND
+      - Either >= 3 distinct episode-length titles (15-70 min) cluster within +/-25%
+        of their median duration, OR
+      - The volume label indicates a TV/multi-disc set (DISC#, D#, SEASON, S#) AND
+        >= 2 distinct episode-length titles (15-70 min) cluster within +/-25%.
+    """
+    titles = info.get("titles") or {}
+    if not titles:
+        return None
+    play_all = play_all_title_ids(info)
+    ep_durs: list[int] = []
+    seen_seg_maps: set[str] = set()
+    has_standalone_feature = False
+
+    for tid in sorted(titles.keys()):
+        tmeta = titles[tid] or {}
+        dur = parse_duration(tmeta.get(9, "0:00:00"))
+        if dur <= 0:
+            continue
+        if dur > MOVIE_TV_FEATURE_MIN_S and tid not in play_all:
+            has_standalone_feature = True
+        if MOVIE_TV_EP_MIN_S <= dur <= MOVIE_TV_EP_MAX_S:
+            seg_map = str(tmeta.get(26) or "").strip()
+            if seg_map:
+                if seg_map in seen_seg_maps:
+                    continue
+                seen_seg_maps.add(seg_map)
+            ep_durs.append(dur)
+
+    if has_standalone_feature:
+        return None
+
+    cluster = _largest_duration_cluster(ep_durs, tol=MOVIE_TV_CLUSTER_TOL)
+    if len(cluster) >= 3:
+        med = _median(cluster)
+        return (
+            f"Disc looks like a multi-episode TV disc ({len(cluster)} episode-length "
+            f"titles clustered around {fmt_dur(int(round(med)))})"
+        )
+
+    eff_label = (label if label is not None else disc_label(info)) or ""
+    if len(cluster) >= 2 and _MOVIE_TV_LABEL_RE.search(eff_label):
+        med = _median(cluster)
+        return (
+            f"Disc looks like a multi-episode TV disc (label {eff_label!r} with "
+            f"{len(cluster)} equal-length titles around {fmt_dur(int(round(med)))})"
+        )
+    return None
+
+
+# --- Bug #7: Accurate pre-rip TV episode count estimator for active-tv-slots ---
+
+def _estimate_playall_count_from_probe(
+    info: dict,
+    tid: int,
+    *,
+    season_median_s: float | None = None,
+) -> int:
+    titles = info.get("titles") or {}
+    tmeta = titles.get(tid) or {}
+    dur = parse_duration(tmeta.get(9, "0:00:00"))
+    min_total = _playall_min_total_s(season_median_s)
+    if dur < min_total:
+        return 1
+
+    if season_median_s is not None and season_median_s > 0:
+        est = int(round(dur / float(season_median_s)))
+        if est >= 2:
+            return est
+
+    # Check if any other standalone episode-length titles on disc reveal episode duration
+    other_durs = [
+        parse_duration((ometa or {}).get(9, "0:00:00"))
+        for otid, ometa in titles.items()
+        if otid != tid
+    ]
+    ep_hints = [
+        d for d in other_durs
+        if TV_MIN_DUR_S <= d <= PLAYALL_EP_MAX_S and dur >= PLAYALL_PRIMARY_MIN_RATIO * d
+    ]
+    if ep_hints:
+        med_hint = _median(ep_hints)
+        if med_hint > 0:
+            est = int(round(dur / med_hint))
+            if est >= 2 and abs(dur - est * med_hint) / dur <= 0.20:
+                return est
+
+    # Use MakeMKV chapter count (TINFO attr 8) when present
+    try:
+        ch_count = int(str(tmeta.get(8) or "0").strip())
+    except ValueError:
+        ch_count = 0
+    if ch_count >= 2:
+        if ch_count <= 12 and PLAYALL_EP_MIN_S <= (dur / ch_count) <= PLAYALL_EP_MAX_S:
+            return ch_count
+        best_cand: tuple[int, float, int] | None = None  # (remainder_pen, cadence_dist, n_eps)
+        for stride in range(2, 13):
+            for rem in (0, 1):
+                eff_ch = ch_count - rem
+                if eff_ch <= 0 or eff_ch % stride != 0:
+                    continue
+                n_eps = eff_ch // stride
+                if n_eps < 2 or n_eps > 12:
+                    continue
+                ep_len = dur / n_eps
+                if not (1100.0 <= ep_len <= 3900.0):
+                    continue
+                # Prefer typical TV cadences (~24m anime/sitcom or ~45m drama)
+                dist = min(abs(ep_len - 1440.0) / 1440.0, abs(ep_len - 2700.0) / 2700.0)
+                cand = (rem, dist, n_eps)
+                if best_cand is None or cand[:2] < best_cand[:2]:
+                    best_cand = cand
+        if best_cand is not None:
+            return best_cand[2]
+
+    # Unchaptered play-all fallback: assume ~45m episodes (minimum 2)
+    return max(2, int(round(dur / 2700.0)))
+
+
+def _seg_tokens(seg_map: str) -> set[str]:
+    return {tok.strip() for tok in seg_map.split(",") if tok.strip()}
+
+
+def estimate_tv_disc_episode_count(
+    item: QueueItem,
+    info: dict,
+    title_ids: list[int],
+    *,
+    season_median_s: float | None = None,
+    no_split_playall: bool = False,
+) -> int:
+    """Estimate the true episode count a TV disc will produce before staging/splitting.
+
+    Handles both:
+      - Primary play-all discs (`len(title_ids) == 1`): estimates split episode count
+        from season median, disc episode hints, or chapter structure / duration so
+        concurrent drives reserve the full range instead of just 1 slot.
+      - Multi-title discs (`len(title_ids) > 1`): deduplicates obvious alternate-angle
+        or playlist clones and filters non-episode duration outliers so extras/clones
+        do not over-reserve episode slots.
+    """
+    if item.expected_disc_episodes and int(item.expected_disc_episodes) > 0:
+        return int(item.expected_disc_episodes)
+    if not title_ids:
+        return 0
+    if len(title_ids) == 1:
+        if no_split_playall:
+            return 1
+        return _estimate_playall_count_from_probe(
+            info, title_ids[0], season_median_s=season_median_s
+        )
+
+    titles = info.get("titles") or {}
+    protected = set(item.expected_title_ids or ())
+    seen_seg_maps: set[str] = set()
+    seen_exact_dur_bytes: set[tuple[int, int]] = set()
+    seen_angle_sigs: list[tuple[int, str, set[str]]] = []
+    deduped: list[tuple[int, int]] = []
+
+    for tid in title_ids:
+        tmeta = titles.get(tid) or {}
+        dur = parse_duration(tmeta.get(9, "0:00:00"))
+        if tid in protected:
+            deduped.append((tid, dur))
+            continue
+        seg_map = str(tmeta.get(26) or "").strip()
+        if seg_map:
+            if seg_map in seen_seg_maps:
+                continue
+            seen_seg_maps.add(seg_map)
+        size_b = _title_size_bytes(tmeta)
+        if dur > 0 and size_b > 0 and (size_b % 1_000_000 != 0):
+            sig = (dur, size_b)
+            if sig in seen_exact_dur_bytes:
+                continue
+            seen_exact_dur_bytes.add(sig)
+        ch_str = str(tmeta.get(8) or "").strip()
+        if dur > 0 and seg_map:
+            toks = _seg_tokens(seg_map)
+            is_angle_dup = False
+            for prev_dur, prev_ch, prev_toks in seen_angle_sigs:
+                if abs(dur - prev_dur) <= 3 and (not ch_str or not prev_ch or ch_str == prev_ch):
+                    union = toks | prev_toks
+                    if union and (len(toks & prev_toks) / len(union)) >= 0.5:
+                        is_angle_dup = True
+                        break
+            if is_angle_dup:
+                continue
+            seen_angle_sigs.append((dur, ch_str, toks))
+        deduped.append((tid, dur))
+
+    if not deduped:
+        return len(title_ids)
+
+    min_dur: float = float(TV_MIN_DUR_S)
+    if season_median_s is not None and 0 < season_median_s < TV_MIN_DUR_S:
+        min_dur = _season_episode_bounds(season_median_s)[0]
+
+    filtered = [
+        (tid, dur)
+        for tid, dur in deduped
+        if tid in protected or dur == 0 or dur >= min_dur
+    ]
+    if not filtered:
+        filtered = deduped
+
+    timed = [(tid, dur) for tid, dur in filtered if dur > 0]
+    if season_median_s is not None and season_median_s > 0 and timed:
+        low, high, _pa = _season_episode_bounds(season_median_s)
+        in_band = [
+            (tid, dur)
+            for tid, dur in filtered
+            if tid in protected or dur == 0 or (low <= dur <= high)
+        ]
+        if in_band:
+            filtered = in_band
+    elif len(timed) >= 3:
+        med = _median([d for _, d in timed])
+        if med > 0:
+            in_band = [
+                (tid, dur)
+                for tid, dur in filtered
+                if tid in protected or dur == 0 or (0.65 * med <= dur <= 1.65 * med)
+            ]
+            if in_band:
+                filtered = in_band
+
+    return max(1, len(filtered))

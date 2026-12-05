@@ -208,7 +208,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
             def fake_popen(cmd, **_kw):
                 events.append("makemkv")
                 stage_dir = Path(cmd[-1])
-                (stage_dir / "title_t00.mkv").write_bytes(b"playall-blob")
+                p_t0 = stage_dir / "title_t00.mkv"; p_t0.write_bytes(b"playall-blob"); os.truncate(p_t0, 4000000000)
                 return _FakeMakemkvProc(
                     ['MSG:5036,0,2,"Copy complete. 1 titles saved.","%1","1"\n'],
                     returncode=0,
@@ -244,6 +244,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                         mock.patch.dict(os.environ, {"BURNDVD_ACTIVE_TV_SLOTS_DIR": str(slots_dir)}),
                         mock.patch.object(ripper, "LOCAL_STAGING_BASE", staging_base),
                         mock.patch.object(ripper, "_free_gb", return_value=500.0),
+                        mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]),
                         mock.patch.object(ripper.subprocess, "Popen", side_effect=_makemkv_popen_dispatch(fake_popen)),
                         mock.patch.object(selection, "ffprobe_dur_s", side_effect=fake_ffprobe_dur),
                         mock.patch.object(ripper, "ffprobe_dur_s", side_effect=fake_ffprobe_dur),
@@ -345,6 +346,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                         mock.patch.dict(os.environ, {"BURNDVD_ACTIVE_TV_SLOTS_DIR": str(slots_dir)}),
                         mock.patch.object(ripper, "LOCAL_STAGING_BASE", staging_base),
                         mock.patch.object(ripper, "_free_gb", return_value=500.0),
+                        mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]),
                         mock.patch.object(ripper.subprocess, "Popen", side_effect=_makemkv_popen_dispatch(failing_makemkv)),
                         mock.patch.object(ripper, "mkvmerge_fallback_rip", side_effect=succeeding_fallback),
                         mock.patch.object(ripper, "ffprobe_dur_s", return_value=1380.0),
@@ -388,6 +390,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                         mock.patch.dict(os.environ, {"BURNDVD_ACTIVE_TV_SLOTS_DIR": str(slots_dir)}),
                         mock.patch.object(ripper, "LOCAL_STAGING_BASE", staging_base),
                         mock.patch.object(ripper, "_free_gb", return_value=500.0),
+                        mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]),
                         mock.patch.object(ripper.subprocess, "Popen", side_effect=_makemkv_popen_dispatch(fail_mk)),
                         mock.patch.object(
                             ripper,
@@ -451,7 +454,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                     drive_serial="DRVPLAYALL1",
                 )
                 stage_dir = Path(cmd[-1])
-                (stage_dir / "title_t00.mkv").write_bytes(b"playall-raw")
+                p_t0 = stage_dir / "title_t00.mkv"; p_t0.write_bytes(b"playall-raw"); os.truncate(p_t0, 4000000000)
                 return _FakeMakemkvProc(
                     ['MSG:5036,0,2,"Copy complete. 1 titles saved.","%1","1"\n'],
                     returncode=0,
@@ -517,7 +520,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                 "BURNDVD_DRIVE_CLAIM": str(claim_dir),
             }
             resolved = drive.ResolvedMakemkvDevice(
-                "disc:1", device_node="/dev/disk5", serial="DRVPLAYALL1"
+                "disc:1", device_node="/dev/disk5", serial="DRVPLAYALL1", verified=True
             )
 
             with contextlib.ExitStack() as stack:
@@ -528,10 +531,13 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                         mock.patch.object(sys, "argv", argv),
                         mock.patch.object(ripper, "LOCAL_STAGING_BASE", staging_base),
                         mock.patch.object(ripper, "_free_gb", return_value=500.0),
+                        mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]),
                         mock.patch.object(ripqueue, "resolve_makemkv_device", return_value=resolved),
                         mock.patch.object(ripper, "resolve_makemkv_device", return_value=resolved),
                         mock.patch.object(ripqueue, "_drive_idx_from_args", return_value=None),
                         mock.patch.object(ripqueue, "check_key_expiry"),
+                        mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]),
+                        mock.patch.object(ripper, "ffprobe_dur_s", return_value=6300.0),
                         mock.patch.object(ripqueue, "wait_for_disc", return_value=("disc", info)),
                         mock.patch.object(ripper.subprocess, "Popen", side_effect=_makemkv_popen_dispatch(fake_popen)),
                         mock.patch.object(selection, "ffprobe_dur_s", side_effect=fake_ffprobe_dur),
@@ -611,7 +617,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                 makemkv_calls += 1
                 stage_dir = Path(cmd[-1])
                 p = stage_dir / "title_t00.mkv"
-                p.write_bytes(b"playall-preserved")
+                p.write_bytes(b"playall-preserved"); os.truncate(p, 4000000000)
                 staged_paths.append(p)
                 return _FakeMakemkvProc(
                     ['MSG:5036,0,2,"Copy complete. 1 titles saved.","%1","1"\n'],
@@ -638,7 +644,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                 "--disc-receipts", str(root / "receipts.jsonl"),
             ]
             resolved = drive.ResolvedMakemkvDevice(
-                "disc:0", device_node="/dev/disk5", serial="DRVFAIL1"
+                "disc:0", device_node="/dev/disk5", serial="DRVFAIL1", verified=True
             )
             env_patch = {
                 "BURNDVD_LOCK_DIR": str(lock_dir),
@@ -654,6 +660,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                         mock.patch.object(sys, "argv", argv),
                         mock.patch.object(ripper, "LOCAL_STAGING_BASE", staging_base),
                         mock.patch.object(ripper, "_free_gb", return_value=500.0),
+                        mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]),
                         mock.patch.object(ripqueue, "resolve_makemkv_device", return_value=resolved),
                         mock.patch.object(ripper, "resolve_makemkv_device", return_value=resolved),
                         mock.patch.object(ripqueue, "_drive_idx_from_args", return_value=None),
@@ -712,7 +719,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                 nonlocal makemkv_calls
                 makemkv_calls += 1
                 stage_dir = Path(cmd[-1])
-                (stage_dir / "title_t00.mkv").write_bytes(b"bad-frames")
+                p_t0 = stage_dir / "title_t00.mkv"; p_t0.write_bytes(b"bad-frames"); os.truncate(p_t0, 10000)
                 return _FakeMakemkvProc(
                     ['MSG:5036,0,2,"Copy complete. 1 titles saved.","%1","1"\n'],
                     returncode=0,
@@ -736,7 +743,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                 "--disc-receipts", str(root / "receipts.jsonl"),
             ]
             resolved = drive.ResolvedMakemkvDevice(
-                "disc:0", device_node="/dev/disk5", serial="DRVVFAIL1"
+                "disc:0", device_node="/dev/disk5", serial="DRVVFAIL1", verified=True
             )
             env_patch = {
                 "BURNDVD_LOCK_DIR": str(lock_dir),
@@ -751,12 +758,14 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                         mock.patch.object(sys, "argv", argv),
                         mock.patch.object(ripper, "LOCAL_STAGING_BASE", staging_base),
                         mock.patch.object(ripper, "_free_gb", return_value=500.0),
+                        mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]),
                         mock.patch.object(ripqueue, "resolve_makemkv_device", return_value=resolved),
                         mock.patch.object(ripper, "resolve_makemkv_device", return_value=resolved),
                         mock.patch.object(ripqueue, "_drive_idx_from_args", return_value=None),
                         mock.patch.object(ripqueue, "check_key_expiry"),
                         mock.patch.object(ripqueue, "wait_for_disc", side_effect=fake_wait),
                         mock.patch.object(ripper.subprocess, "Popen", side_effect=_makemkv_popen_dispatch(fake_popen)),
+                        mock.patch.object(ripper, "ffprobe_dur_s", return_value=6300.0),
                         mock.patch.object(ripper, "verify", return_value=(False, "corrupt decode")),
                         mock.patch.object(ripqueue, "beep"),
                         mock.patch.object(ripper, "beep"),
@@ -798,7 +807,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
 
                 def fake_popen(cmd, **_kw):
                     stage_dir = Path(cmd[-1])
-                    (stage_dir / "title_t00.mkv").write_bytes(b"movie-data")
+                    p_t0 = stage_dir / "title_t00.mkv"; p_t0.write_bytes(b"movie-data"); os.truncate(p_t0, 1000)
                     return _FakeMakemkvProc(
                         ['MSG:5036,0,2,"Copy complete. 1 titles saved.","%1","1"\n'],
                         returncode=0,
@@ -822,7 +831,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                 if no_eject:
                     argv.append("--no-eject")
                 resolved = drive.ResolvedMakemkvDevice(
-                    "disc:0", device_node="/dev/disk5", serial="DRVEJECT1"
+                    "disc:0", device_node="/dev/disk5", serial="DRVEJECT1", verified=True
                 )
                 env_patch = {
                     "BURNDVD_LOCK_DIR": str(lock_dir),
@@ -837,11 +846,14 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                             mock.patch.object(sys, "argv", argv),
                             mock.patch.object(ripper, "LOCAL_STAGING_BASE", staging_base),
                             mock.patch.object(ripper, "_free_gb", return_value=500.0),
+                        mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]),
                             mock.patch.object(ripqueue, "resolve_makemkv_device", return_value=resolved),
                             mock.patch.object(ripper, "resolve_makemkv_device", return_value=resolved),
                             mock.patch.object(ripqueue, "_drive_idx_from_args", return_value=None),
                             mock.patch.object(ripqueue, "check_key_expiry"),
-                            mock.patch.object(ripqueue, "wait_for_disc", return_value=("disc", info)),
+                            mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]),
+                        mock.patch.object(ripper, "ffprobe_dur_s", return_value=6300.0),
+                        mock.patch.object(ripqueue, "wait_for_disc", return_value=("disc", info)),
                             mock.patch.object(ripper.subprocess, "Popen", side_effect=_makemkv_popen_dispatch(fake_popen)),
                             mock.patch.object(ripper, "_await_dir_writable", return_value=nas),
                             mock.patch.object(ripper, "log_final_durations"),
@@ -884,7 +896,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
 
             def fake_popen(cmd, **_kw):
                 stage_dir = Path(cmd[-1])
-                (stage_dir / "title_t00.mkv").write_bytes(b"sync-movie")
+                p_t0 = stage_dir / "title_t00.mkv"; p_t0.write_bytes(b"sync-movie"); os.truncate(p_t0, 1000)
                 return _FakeMakemkvProc(
                     ['MSG:5036,0,2,"Copy complete. 1 titles saved.","%1","1"\n'],
                     returncode=0,
@@ -911,7 +923,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                 "--disc-receipts", str(root / "receipts.jsonl"),
             ]
             resolved = drive.ResolvedMakemkvDevice(
-                "disc:0", device_node="/dev/disk5", serial="DRVSYNC1"
+                "disc:0", device_node="/dev/disk5", serial="DRVSYNC1", verified=True
             )
             env_patch = {
                 "BURNDVD_LOCK_DIR": str(lock_dir),
@@ -929,12 +941,16 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                         mock.patch.object(sys, "argv", argv),
                         mock.patch.object(ripper, "LOCAL_STAGING_BASE", staging_base),
                         mock.patch.object(ripper, "_free_gb", return_value=500.0),
+                        mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]),
                         mock.patch.object(ripqueue, "resolve_makemkv_device", return_value=resolved),
                         mock.patch.object(ripper, "resolve_makemkv_device", return_value=resolved),
                         mock.patch.object(ripqueue, "_drive_idx_from_args", return_value=None),
                         mock.patch.object(ripqueue, "check_key_expiry"),
+                        mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]),
+                        mock.patch.object(ripper, "ffprobe_dur_s", return_value=6300.0),
                         mock.patch.object(ripqueue, "wait_for_disc", return_value=("disc", info)),
                         mock.patch.object(ripper.subprocess, "Popen", side_effect=_makemkv_popen_dispatch(fake_popen)),
+                        mock.patch.object(ripper, "ffprobe_dur_s", return_value=6300.0),
                         mock.patch.object(ripper, "move_with_progress", side_effect=tracked_move),
                         mock.patch.object(ripqueue, "log_final_durations"),
                         mock.patch.object(ripqueue, "beep"),
@@ -1011,7 +1027,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
 
             def fake_popen(cmd, **_kw):
                 stage_dir = Path(cmd[-1])
-                (stage_dir / "title_t00.mkv").write_bytes(b"disc2-playall")
+                p_t0 = stage_dir / "title_t00.mkv"; p_t0.write_bytes(b"disc2-playall"); os.truncate(p_t0, 3000000000)
                 return _FakeMakemkvProc(
                     ['MSG:5036,0,2,"Copy complete. 1 titles saved.","%1","1"\n'],
                     returncode=0,
@@ -1040,6 +1056,7 @@ class TestEarlyReleaseBeforeSplit(unittest.TestCase):
                         mock.patch.dict(os.environ, {"BURNDVD_ACTIVE_TV_SLOTS_DIR": str(slots_dir)}),
                         mock.patch.object(ripper, "LOCAL_STAGING_BASE", staging_base),
                         mock.patch.object(ripper, "_free_gb", return_value=500.0),
+                        mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]),
                         mock.patch.object(ripper.subprocess, "Popen", side_effect=_makemkv_popen_dispatch(fake_popen)),
                         mock.patch.object(selection, "ffprobe_dur_s", side_effect=fake_ffprobe_dur),
                         mock.patch.object(ripper, "ffprobe_dur_s", side_effect=fake_ffprobe_dur),

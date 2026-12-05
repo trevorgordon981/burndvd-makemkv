@@ -124,11 +124,19 @@ def ocr_pgs_track(
     """Extract one PGS track via `mkvextract`, decode bitmaps, OCR, and write SRT."""
     with tempfile.TemporaryDirectory(prefix="subocr-") as td:
         sup = Path(td) / f"track{track.index}.sup"
-        r = subprocess.run(
-            ["mkvextract", "tracks", str(mkv), f"{track.index}:{sup}"],
-            capture_output=True,
-            text=True,
-        )
+        try:
+            r = subprocess.run(
+                ["mkvextract", "tracks", str(mkv), f"{track.index}:{sup}"],
+                capture_output=True,
+                text=True,
+                timeout=1800,
+            )
+        except subprocess.TimeoutExpired:
+            print(
+                f"{C.RED}  mkvextract timed out for track {track.index}{C.R}",
+                file=sys.stderr,
+            )
+            return False
         if r.returncode != 0 or not sup.exists():
             err_msg = (r.stderr or r.stdout).strip()[:200]
             print(
@@ -162,11 +170,19 @@ def ocr_vobsub_track(
     """Extract one DVD VobSub track via `mkvextract`, decode SPU bitmaps, OCR, and write SRT."""
     with tempfile.TemporaryDirectory(prefix="subocr-") as td:
         idx = Path(td) / f"track{track.index}.idx"
-        r = subprocess.run(
-            ["mkvextract", "tracks", str(mkv), f"{track.index}:{idx}"],
-            capture_output=True,
-            text=True,
-        )
+        try:
+            r = subprocess.run(
+                ["mkvextract", "tracks", str(mkv), f"{track.index}:{idx}"],
+                capture_output=True,
+                text=True,
+                timeout=1800,
+            )
+        except subprocess.TimeoutExpired:
+            print(
+                f"{C.RED}  mkvextract timed out for VobSub track {track.index}{C.R}",
+                file=sys.stderr,
+            )
+            return False
         sub = idx.with_suffix(".sub")
         if r.returncode != 0 or not idx.exists() or not sub.exists():
             err_msg = (r.stderr or r.stdout).strip()[:200]

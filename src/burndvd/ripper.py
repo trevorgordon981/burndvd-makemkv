@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import asdict
@@ -43,6 +44,14 @@ from burndvd.config import (
 )
 from burndvd.drive import (
     DriveSlotConflictError,
+    ResolvedMakemkvDevice,
+    _disc_selector_index,
+    _expected_physical_serials,
+    _explicit_drive_serial,
+    _explicit_drive_target,
+    _explicit_usb_serial,
+    _normalize_volume_label,
+    _resolve_drive_target,
     append_log,
     beep,
     disc_present,
@@ -50,8 +59,10 @@ from burndvd.drive import (
     invalidate_resolved_device_cache,
     resolve_makemkv_device,
     respin_drive,
+    unmount_blocking_volume,
 )
 from burndvd.fallback import mkvmerge_fallback_rip
+from burndvd.loudness import normalize_tv_files_postrip
 from burndvd.metadata import (
     clear_tv_slot_reservation,
     scan_season_highest_episode,
@@ -89,6 +100,9 @@ from burndvd.nas import (
 from burndvd import probe as _probe
 from burndvd.probe import (
     _reader,
+    _title_size_bytes,
+    disc_label,
+    disc_volume_candidates,
     ffprobe_dur_s,
     log_final_durations,
     parse_duration,
@@ -103,6 +117,7 @@ from burndvd.selection import (
     _alt_playlist_duplicate,
     episode_bonus_split,
     estimate_playall_episode_count,
+    estimate_tv_disc_episode_count,
     existing_content_collision,
     existing_season_median_dur_s,
     movie_filename,
@@ -381,11 +396,13 @@ def _remux_mkv_timestamps_lossless(path: str) -> tuple[bool, str]:
         tmp.unlink(missing_ok=True)
     except OSError:
         pass
+    src_dur = ffprobe_dur_s(str(src))
     try:
         res = subprocess.run(
             [mkvm, "-q", "-o", str(tmp), str(src)],
             capture_output=True,
             text=True,
+            timeout=1800,
         )
         if res.returncode not in (0, 1):
             tmp.unlink(missing_ok=True)
@@ -394,8 +411,39 @@ def _remux_mkv_timestamps_lossless(path: str) -> tuple[bool, str]:
         if not tmp.is_file() or tmp.stat().st_size <= 0:
             tmp.unlink(missing_ok=True)
             return False, "mkvmerge produced empty output"
+        if src_dur > 0:
+            tmp_dur = ffprobe_dur_s(str(tmp))
+            dur_tol = max(5.0, 0.05 * src_dur)
+            if tmp_dur <= 0 or abs(tmp_dur - src_dur) > dur_tol:
+                tmp.unlink(missing_ok=True)
+                return (
+                    False,
+                    f"mkvmerge remux duration mismatch ({tmp_dur:.1f}s vs {src_dur:.1f}s)",
+                )
+        try:
+            tfd = os.open(str(tmp), os.O_RDONLY)
+            try:
+                os.fsync(tfd)
+            finally:
+                os.close(tfd)
+        except OSError:
+            pass
         os.replace(tmp, src)
+        try:
+            dfd = os.open(str(src.parent), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
         return True, ""
+    except subprocess.TimeoutExpired:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False, "mkvmerge remux timed out after 1800s"
     except OSError as exc:
         try:
             tmp.unlink(missing_ok=True)
@@ -430,25 +478,40 @@ def _build_verify_ffmpeg_cmd(
     return cmd
 
 
+VERIFY_FFMPEG_TIMEOUT_S = 3600
+
+
 def _run_verify_ffmpeg(
     p: str, *, use_vt: bool, relax_dts_muxer: bool = False
 ) -> tuple[subprocess.CompletedProcess, str]:
-    r = subprocess.run(
-        _build_verify_ffmpeg_cmd(
-            p, use_videotoolbox_vld=use_vt, relax_dts_muxer=relax_dts_muxer
-        ),
-        capture_output=True,
-        text=True,
+    cmd = _build_verify_ffmpeg_cmd(
+        p, use_videotoolbox_vld=use_vt, relax_dts_muxer=relax_dts_muxer
     )
-    stderr_txt = (getattr(r, "stderr", "") or "").strip()
-    if use_vt and r.returncode != 0 and _is_hwaccel_init_error(stderr_txt):
+    try:
         r = subprocess.run(
-            _build_verify_ffmpeg_cmd(
-                p, use_videotoolbox_vld=False, relax_dts_muxer=relax_dts_muxer
-            ),
+            cmd,
             capture_output=True,
             text=True,
+            timeout=VERIFY_FFMPEG_TIMEOUT_S,
         )
+    except subprocess.TimeoutExpired:
+        msg = f"ffmpeg verify timed out after {VERIFY_FFMPEG_TIMEOUT_S}s"
+        return subprocess.CompletedProcess(cmd, 124, stdout="", stderr=msg), msg
+    stderr_txt = (getattr(r, "stderr", "") or "").strip()
+    if use_vt and r.returncode != 0 and _is_hwaccel_init_error(stderr_txt):
+        sw_cmd = _build_verify_ffmpeg_cmd(
+            p, use_videotoolbox_vld=False, relax_dts_muxer=relax_dts_muxer
+        )
+        try:
+            r = subprocess.run(
+                sw_cmd,
+                capture_output=True,
+                text=True,
+                timeout=VERIFY_FFMPEG_TIMEOUT_S,
+            )
+        except subprocess.TimeoutExpired:
+            msg = f"ffmpeg verify timed out after {VERIFY_FFMPEG_TIMEOUT_S}s"
+            return subprocess.CompletedProcess(sw_cmd, 124, stdout="", stderr=msg), msg
         stderr_txt = (getattr(r, "stderr", "") or "").strip()
     return r, stderr_txt
 
@@ -503,14 +566,19 @@ def _verify_single(p: str) -> tuple[bool, str]:
             return False, f"{p}: {probe_err}"
         if expected_dur is not None and expected_dur > 0:
             decoded_s = _parse_ffmpeg_out_time_s(getattr(r, "stdout", "") or "")
-            if decoded_s is not None:
-                tol = max(0.25, min(10.0, expected_dur * 0.05))
-                if decoded_s <= 0 or (expected_dur - decoded_s) > tol:
-                    return (
-                        False,
-                        f"{p}: truncated stream (decoded {decoded_s:.2f}s of "
-                        f"{expected_dur:.2f}s container duration)",
-                    )
+            if decoded_s is None:
+                return (
+                    False,
+                    f"{p}: ffmpeg produced no decoded duration progress "
+                    f"(expected {expected_dur:.2f}s container duration)",
+                )
+            tol = max(0.25, min(10.0, expected_dur * 0.05))
+            if decoded_s <= 0 or (expected_dur - decoded_s) > tol:
+                return (
+                    False,
+                    f"{p}: truncated stream (decoded {decoded_s:.2f}s of "
+                    f"{expected_dur:.2f}s container duration)",
+                )
     return True, ""
 
 
@@ -530,6 +598,38 @@ def verify(paths: list[str]) -> tuple[bool, str]:
     return True, ""
 
 
+def run_tv_loudness_postrip(args, item: QueueItem, files: list[str]) -> list:
+    """Normalize TV episode audio to -23.10 LUFS post-rip (tv-season only, fail-open)."""
+    if (
+        getattr(args, "no_loudness_norm", False)
+        or getattr(item, "type", None) != "tv-season"
+        or not files
+    ):
+        return []
+
+    def _warn(msg: str) -> None:
+        try:
+            append_log(args, f"LOUDNESS_WARN {item.title} :: {msg}")
+        except Exception:
+            pass
+        print(
+            f"{C.YLW}Warning: TV loudness normalization skipped/failed ({msg}); "
+            f"verified media remains committed.{C.R}",
+            flush=True,
+        )
+
+    def _info(msg: str) -> None:
+        print(f"{C.D}  loudness: {msg}{C.R}", flush=True)
+
+    return normalize_tv_files_postrip(
+        files,
+        item_type=item.type,
+        enabled=True,
+        warn_fn=_warn,
+        info_fn=_info,
+    )
+
+
 def run_subocr_postrip(args, files: list[str]) -> None:
     """Detach a background `subocr --post-rip` run (subocr itself owns subocr.flock)."""
     if getattr(args, "no_subocr", False) or not files:
@@ -539,7 +639,7 @@ def run_subocr_postrip(args, files: list[str]) -> None:
         return
     log_dir = Path.home() / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / f"subocr-postrip-{int(time.time())}.log"
+    log_path = log_dir / f"subocr-postrip-{int(time.time())}-{os.getpid()}.log"
     runner = (
         "import os, subprocess, sys; "
         "os.environ['PATH'] = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:' + os.environ.get('PATH', ''); "
@@ -1381,6 +1481,23 @@ def _run_finalize(
                 on_complete(result)
             media_committed = True
             try:
+                run_tv_loudness_postrip(args, item, files)
+            except Exception as loud_exc:
+                warn_msg = (
+                    f"LOUDNESS_WARN {item.title} disc{disc_n} :: "
+                    f"{type(loud_exc).__name__}: {loud_exc}"
+                )
+                try:
+                    append_log(args, warn_msg)
+                except Exception:
+                    pass
+                print(
+                    f"{C.YLW}Warning: TV loudness normalization failed "
+                    f"({type(loud_exc).__name__}): {loud_exc} "
+                    f"(verified media already committed).{C.R}",
+                    flush=True,
+                )
+            try:
                 run_subocr_postrip(args, files)
             except Exception as ocr_exc:
                 warn_msg = (
@@ -1555,6 +1672,320 @@ def _log_missing_episode(
         return log_path
     except OSError:
         return None
+
+
+_GENERIC_DISC_TOKENS = frozenset(
+    {
+        "bdrom",
+        "bd",
+        "bdmv",
+        "bluray",
+        "dvd",
+        "dvdvideo",
+        "dvdrom",
+        "uhd",
+        "uhdbd",
+        "disc",
+        "volume",
+        "untitled",
+        "movie",
+        "feature",
+        "mainfeature",
+        "logicalvolumeid",
+        "mydisc",
+        "video",
+        "unknown",
+        "title",
+    }
+)
+_GENERIC_PREFIX_RE = re.compile(
+    r"^(?:title\d*|t\d+|[a-z]\d+|disc[\s_-]*\d*|movie|feature|main|video|track[\s_-]*\d*|playlist(?:[\s_-]*\d+)?)$",
+    re.IGNORECASE,
+)
+_LABEL_NOISE_TOKENS = frozenset(
+    {
+        "uhd",
+        "4k",
+        "bd",
+        "dvd",
+        "us",
+        "uk",
+        "en",
+        "ntsc",
+        "pal",
+        "se",
+        "ee",
+        "ws",
+        "fs",
+        "ce",
+        "d1",
+        "d2",
+        "d3",
+        "d4",
+        "disc",
+        "disc1",
+        "disc2",
+        "disc3",
+        "disc4",
+        "bonus",
+        "theatrical",
+        "extended",
+        "unrated",
+        "directors",
+        "director",
+        "cut",
+        "edition",
+        "special",
+        "remastered",
+        "hdr",
+        "dolby",
+    }
+)
+
+
+def _is_generic_disc_label(raw: str | None) -> bool:
+    if not raw:
+        return True
+    s = raw.strip()
+    if not s or s.lower() == "(unknown)":
+        return True
+    norm = _normalize_volume_label(s)
+    if not norm or norm in _GENERIC_DISC_TOKENS:
+        return True
+    if _GENERIC_PREFIX_RE.fullmatch(s):
+        return True
+    if re.fullmatch(r"(?:disc|dvd|bd|uhd|volume|untitled|track|title)\d*", norm):
+        return True
+    return False
+
+
+def _label_tokens(raw: str) -> set[str]:
+    cleaned = re.sub(r"[^A-Za-z0-9]+", " ", (raw or "").lower()).strip()
+    toks = {t for t in cleaned.split() if t and t not in _LABEL_NOISE_TOKENS}
+    # Drop bare season/disc/year tags when other distinctive words exist
+    filtered = {
+        t
+        for t in toks
+        if not re.fullmatch(r"(?:s\d+|d\d+|ep?\d+|19\d\d|20\d\d)", t)
+    }
+    return filtered or toks
+
+
+def _labels_contradict(observed: str, expected_labels: list[str]) -> bool:
+    """Return True if non-generic `observed` clearly contradicts ALL non-generic `expected_labels`."""
+    if _is_generic_disc_label(observed):
+        return False
+    valid_expected = [lbl for lbl in expected_labels if not _is_generic_disc_label(lbl)]
+    if not valid_expected:
+        return False
+    obs_norm = _normalize_volume_label(observed)
+    obs_compact = re.sub(r"[^a-z0-9]+", "", observed.lower())
+    obs_toks = _label_tokens(observed)
+    if not obs_norm:
+        return False
+    for exp in valid_expected:
+        exp_norm = _normalize_volume_label(exp)
+        exp_compact = re.sub(r"[^a-z0-9]+", "", exp.lower())
+        if not exp_norm:
+            continue
+        if obs_norm == exp_norm or (obs_compact and obs_compact == exp_compact):
+            return False
+        if len(obs_norm) >= 4 and len(exp_norm) >= 4:
+            if obs_norm in exp_norm or exp_norm in obs_norm:
+                return False
+        if len(obs_compact) >= 4 and len(exp_compact) >= 4:
+            if obs_compact in exp_compact or exp_compact in obs_compact:
+                return False
+        exp_toks = _label_tokens(exp)
+        if obs_toks and exp_toks:
+            if obs_toks <= exp_toks or exp_toks <= obs_toks:
+                return False
+            inter = obs_toks & exp_toks
+            union = obs_toks | exp_toks
+            if union and (len(inter) / len(union)) >= 0.75:
+                return False
+    return True
+
+
+def _expected_disc_labels(args, info: dict) -> list[str]:
+    labels: list[str] = []
+    if not isinstance(args, str):
+        ev = (getattr(args, "expected_volume", None) or "").strip()
+        if ev:
+            labels.append(ev)
+    for cand in disc_volume_candidates(info):
+        if cand and cand not in labels:
+            labels.append(cand)
+    dl = disc_label(info)
+    if dl and dl != "(unknown)" and dl not in labels:
+        labels.append(dl)
+    return labels
+
+
+def _is_pinned_drive(args) -> bool:
+    if isinstance(args, str):
+        return False
+    _, exp_node = _explicit_drive_target(args)
+    exp_serial = _explicit_drive_serial(args)
+    exp_usb = _explicit_usb_serial(args)
+    exp_vol = (getattr(args, "expected_volume", None) or "").strip()
+    return bool(exp_node or exp_serial or exp_usb or exp_vol)
+
+
+def _call_resolve_makemkv_device(args, *, force_refresh: bool = False):
+    if force_refresh:
+        try:
+            return resolve_makemkv_device(args, force_refresh=True)
+        except TypeError:
+            return resolve_makemkv_device(args)
+    return resolve_makemkv_device(args)
+
+
+def _resolve_rip_unmount_target(args) -> tuple[int | None, str | None]:
+    exp_drive, exp_node = _explicit_drive_target(args)
+    if exp_node is None and not isinstance(args, str):
+        has_serial = bool(
+            getattr(args, "drive_serial", None)
+            or getattr(args, "usb_serial", None)
+            or getattr(args, "_resolved_drive_serial", None)
+            or os.environ.get("BURNDVD_DRIVE_SERIAL", "").strip()
+            or os.environ.get("BURNDVD_USB_SERIAL", "").strip()
+        )
+        if has_serial:
+            try:
+                res_drive, res_node, _ = _resolve_drive_target(args, probe=True)
+                if res_node:
+                    exp_node = res_node
+                if exp_drive is None and res_drive is not None:
+                    exp_drive = res_drive
+            except Exception:
+                pass
+    return exp_drive, exp_node
+
+
+def _ffprobe_video_stream_ok(path: str) -> bool:
+    """Confirm via ffprobe that `path` contains an intact video stream (width > 0 and height > 0)."""
+    try:
+        r = subprocess.run(
+            [
+                FFPROBE_BIN,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_type,width,height",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return False
+        data = json.loads(r.stdout)
+        for st in data.get("streams") or []:
+            if st.get("codec_type") != "video":
+                continue
+            w = int(st.get("width") or 0)
+            h = int(st.get("height") or 0)
+            if w > 0 and h > 0:
+                return True
+        return False
+    except (OSError, ValueError, TypeError, json.JSONDecodeError, subprocess.TimeoutExpired):
+        return False
+
+
+def _validate_staged_rips_sanity(
+    args,
+    info: dict,
+    rips: list[Path],
+    *,
+    used_fallback: bool = False,
+    item: QueueItem | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed sanity gate validating staged MKVs against probed title metadata and disc label."""
+    expected_labels = _expected_disc_labels(args, info)
+    if item is not None and getattr(item, "title", None):
+        it_title = str(item.title).strip()
+        if it_title and it_title not in expected_labels:
+            expected_labels.append(it_title)
+    titles_map = info.get("titles", {}) or {}
+    for src in rips:
+        try:
+            act_bytes = src.stat().st_size
+        except OSError as exc:
+            return False, f"cannot stat staged file {src.name}: {exc}"
+
+        tid = title_num_from_filename(src.name)
+        tmeta = titles_map.get(tid, {}) if (not used_fallback and tid is not None) else {}
+
+        if tmeta:
+            exp_dur = parse_duration(tmeta.get(9, "0:00:00"))
+            act_dur = 0.0
+            dur_matched = False
+            if exp_dur > 0:
+                act_dur = ffprobe_dur_s(str(src))
+                tol = max(15.0, 0.05 * exp_dur)
+                if act_dur <= 0 or abs(act_dur - exp_dur) > tol:
+                    return (
+                        False,
+                        f"duration mismatch for {src.name}: actual {act_dur:.1f}s vs "
+                        f"probed {exp_dur}s (tol {tol:.1f}s)",
+                    )
+                dur_matched = True
+            exp_bytes = _title_size_bytes(tmeta)
+            if exp_bytes > 0:
+                lo = 0.65 * exp_bytes
+                hi = 1.35 * exp_bytes
+                if not (lo <= act_bytes <= hi):
+                    # Blu-ray secondary-stream / PiP / stripped-track exemption:
+                    # MakeMKV TINFO:11 reports raw M2TS/PiP container size while
+                    # muxed 720p/SD bonus or Enhanced-Viewing tracks can be 10%-65%
+                    # of probed bytes with exact duration match and intact video.
+                    avg_bps = (act_bytes * 8.0 / act_dur) if act_dur > 0 else 0.0
+                    secondary_stream_ok = (
+                        act_bytes < lo
+                        and dur_matched
+                        and act_bytes >= 250_000_000
+                        and act_bytes >= 0.10 * exp_bytes
+                        and avg_bps >= 1_000_000.0
+                        and _ffprobe_video_stream_ok(str(src))
+                    )
+                    if secondary_stream_ok:
+                        pct = (act_bytes / exp_bytes) * 100.0
+                        msg = (
+                            f"size-ratio exemption for {src.name}: actual {act_bytes} bytes "
+                            f"({pct:.1f}% of probed {exp_bytes} bytes, {avg_bps / 1e6:.2f} Mbps) "
+                            f"— duration matched ({act_dur:.1f}s vs {exp_dur}s) & intact video stream"
+                        )
+                        try:
+                            append_log(args, f"SANITY_EXEMPT {msg}")
+                        except OSError:
+                            pass
+                        print(f"  {C.YLW}warning:{C.R} {msg}", flush=True)
+                    else:
+                        return (
+                            False,
+                            f"size mismatch for {src.name}: actual {act_bytes} bytes vs "
+                            f"probed {exp_bytes} bytes (allowed 65%-135%)",
+                        )
+
+        # Check non-generic filename prefix against probed disc label / expected_volume
+        # (Skip for mkvmerge_fallback which synthesizes filenames from item.title itself.)
+        if not used_fallback:
+            m = re.match(r"^(.*)_t\d+$", src.stem, re.IGNORECASE)
+            prefix = (m.group(1) if m else src.stem).strip()
+            if prefix and not _is_generic_disc_label(prefix):
+                if _labels_contradict(prefix, expected_labels):
+                    return (
+                        False,
+                        f"filename prefix {prefix!r} ({src.name}) contradicts expected "
+                        f"disc label(s) {expected_labels!r}",
+                    )
+    return True, ""
 
 
 def rip(
@@ -1755,20 +2186,16 @@ def _rip_impl(
         and title_ids
         and not getattr(args, "rerip_review", False)
     ):
-        _res_start = starting_ep(item, disc_n, state, target_dir=target_dir)
-        _pre_est = max(len(title_ids), int(item.expected_disc_episodes or 0))
-        if (
-            len(title_ids) == 1
-            and not getattr(args, "no_split_playall", False)
-            and season_median_s is not None
-            and season_median_s > 0
-        ):
-            _t0_meta = (info.get("titles") or {}).get(title_ids[0]) or {}
-            _t0_dur = parse_duration(_t0_meta.get(9, "0:00:00"))
-            if _t0_dur >= PLAYALL_MIN_TOTAL_S:
-                _pre_est = max(
-                    _pre_est, int(round(_t0_dur / float(season_median_s)))
-                )
+        _pre_est = estimate_tv_disc_episode_count(
+            item,
+            info,
+            title_ids,
+            season_median_s=season_median_s,
+            no_split_playall=bool(getattr(args, "no_split_playall", False)),
+        )
+        _res_start = starting_ep(
+            item, disc_n, state, target_dir=target_dir, episode_count=_pre_est
+        )
         write_tv_slot_reservation(
             pid=os.getpid(),
             title=item.title,
@@ -1841,16 +2268,35 @@ def _rip_impl(
             target_payload["_preverify_pool"] = preverify_pool
             preverify_holder["transferred"] = True
 
-    force_device_refresh = False
+    expected_disc_labels = _expected_disc_labels(args, info)
+    wrong_disc_abort: str | None = None
+    force_device_refresh = True
     for sel_idx, selector in enumerate(selectors, 1):
         sel_start = time.time()
         before_mkvs = set(staging.glob("*.mkv"))
         try:
-            resolved_device = (
-                resolve_makemkv_device(args, force_refresh=True)
-                if force_device_refresh
-                else resolve_makemkv_device(args)
-            )
+            resolved_device = _call_resolve_makemkv_device(args, force_refresh=True)
+            _serial_verified = False
+            if isinstance(resolved_device, ResolvedMakemkvDevice) and resolved_device.serial:
+                _exp_opt, _ = _expected_physical_serials(args)
+                _exp_ser = (
+                    _exp_opt
+                    or getattr(args, "_resolved_drive_serial", None)
+                    or os.environ.get("BURNDVD_DRIVE_SERIAL")
+                    or ""
+                ).strip()
+                if _exp_ser and resolved_device.serial.strip().casefold() == _exp_ser.casefold():
+                    _serial_verified = True
+            if (
+                _is_pinned_drive(args)
+                and isinstance(resolved_device, ResolvedMakemkvDevice)
+                and not resolved_device.verified
+                and not _serial_verified
+            ):
+                raise DriveSlotConflictError(
+                    f"refusing unverified MakeMKV slot resolution {resolved_device} "
+                    f"for pinned drive"
+                )
             force_device_refresh = False
         except DriveSlotConflictError as exc:
             invalidate_resolved_device_cache()
@@ -1880,8 +2326,17 @@ def _rip_impl(
         interrupted = False
         stalled = False
 
+        resolved_disc_idx = _disc_selector_index(str(resolved_device))
         try:
             with disc_slot_lock(resolved_device, target=args):
+                if resolved_disc_idx is not None and _probe._optical_mounts():
+                    exp_drive, exp_node = _resolve_rip_unmount_target(args)
+                    if exp_node is not None or exp_drive is not None:
+                        unmount_blocking_volume(
+                            None, drutil_drive=exp_drive, device_node=exp_node
+                        )
+                    else:
+                        unmount_blocking_volume(None, drive_idx=resolved_disc_idx)
                 print(f"{C.D}{prefix}$ {' '.join(cmd)}{C.R}")
                 proc = subprocess.Popen(
                     cmd,
@@ -1952,6 +2407,42 @@ def _rip_impl(
                                 pass
                         elif tag == "PRGT" and f and len(f) >= 3:
                             cur_task = f[2]
+                        elif tag == "CINFO" and f and len(f) >= 3 and f[0] in ("2", "32"):
+                            obs_lbl = (f[2] or "").strip()
+                            if obs_lbl and _labels_contradict(obs_lbl, expected_disc_labels):
+                                wrong_disc_abort = (
+                                    f"CINFO:{f[0]} label {obs_lbl!r} contradicts expected "
+                                    f"{expected_disc_labels!r}"
+                                )
+                                proc.terminate()
+                                try:
+                                    proc.wait(timeout=10)
+                                except subprocess.TimeoutExpired:
+                                    proc.kill()
+                                    proc.wait()
+                                break
+                        elif tag == "DRV" and f and len(f) >= 7:
+                            try:
+                                drv_idx_emitted = int(f[0])
+                            except ValueError:
+                                drv_idx_emitted = None
+                            if (
+                                resolved_disc_idx is not None
+                                and drv_idx_emitted == resolved_disc_idx
+                            ):
+                                obs_lbl = (f[5] or "").strip()
+                                if obs_lbl and _labels_contradict(obs_lbl, expected_disc_labels):
+                                    wrong_disc_abort = (
+                                        f"DRV:{drv_idx_emitted} label {obs_lbl!r} contradicts "
+                                        f"expected {expected_disc_labels!r}"
+                                    )
+                                    proc.terminate()
+                                    try:
+                                        proc.wait(timeout=10)
+                                    except subprocess.TimeoutExpired:
+                                        proc.kill()
+                                        proc.wait()
+                                    break
                         elif tag == "MSG" and f and len(f) >= 4:
                             msgs.append(f[3])
                             if len(msgs) > 50:
@@ -1993,6 +2484,19 @@ def _rip_impl(
             raise
 
         sys.stdout.write("\n")
+
+        if wrong_disc_abort:
+            invalidate_resolved_device_cache()
+            append_log(
+                args,
+                f"WRONG_DISC_SANITY_FAIL {item.title} disc{disc_n} :: {wrong_disc_abort}",
+            )
+            print(
+                f"{C.RED}WRONG_DISC_SANITY_FAIL: {wrong_disc_abort}{C.R}",
+                flush=True,
+            )
+            shutil.rmtree(staging, ignore_errors=True)
+            return False, f"WRONG_DISC_SANITY_FAIL: {wrong_disc_abort}"
 
         if stalled:
             fail_reason = (
@@ -2120,6 +2624,20 @@ def _rip_impl(
             shutil.rmtree(staging, ignore_errors=True)
             return False, "no .mkv files in staging despite save-summary success"
 
+    # Fail-Closed Post-Rip Sanity Gate BEFORE on_optical_done(), eject, or publish.
+    sanity_ok, sanity_err = _validate_staged_rips_sanity(
+        args, info, rips, used_fallback=used_fallback, item=item
+    )
+    if not sanity_ok:
+        invalidate_resolved_device_cache()
+        append_log(
+            args,
+            f"WRONG_DISC_SANITY_FAIL {item.title} disc{disc_n} :: {sanity_err}",
+        )
+        print(f"{C.RED}WRONG_DISC_SANITY_FAIL: {sanity_err}{C.R}", flush=True)
+        shutil.rmtree(staging, ignore_errors=True)
+        return False, f"WRONG_DISC_SANITY_FAIL: {sanity_err}"
+
     # Optical extraction (MakeMKV and any optical mkvmerge fallback) is now
     # complete on local SSD. Unless every selected episode title failed
     # optically, lock in an accurate TV slot reservation (including play-all
@@ -2138,9 +2656,15 @@ def _rip_impl(
             and item.season
             and not getattr(args, "rerip_review", False)
         ):
-            _post_opt_start = starting_ep(item, disc_n, state, target_dir=target_dir)
+            _post_opt_start = starting_ep(
+                item, disc_n, state, target_dir=target_dir, episode_count=max(len(rips), len(title_ids))
+            )
             _est_playall = estimate_playall_episode_count(
-                args, rips, info=info, season_median_s=season_median_s
+                args,
+                rips,
+                info=info,
+                season_median_s=season_median_s,
+                expected_episodes=item.expected_disc_episodes,
             )
             _fb_count = 0
             if used_fallback:
@@ -2231,15 +2755,21 @@ def _rip_impl(
     _dur_cache: dict[str, int] = {}
 
     def _src_dur_s(src: Path) -> int:
-        if not used_fallback:
-            tnum = title_num_from_filename(src.name)
-            if tnum is not None:
-                d = parse_duration(info.get("titles", {}).get(tnum, {}).get(9, "0:00:00"))
-                if d:
-                    return d
         key = str(src)
         if key not in _dur_cache:
-            _dur_cache[key] = int(ffprobe_dur_s(key))
+            actual_s = int(ffprobe_dur_s(key))
+            if actual_s > 0:
+                _dur_cache[key] = actual_s
+            elif not used_fallback:
+                tnum = title_num_from_filename(src.name)
+                d = (
+                    parse_duration(info.get("titles", {}).get(tnum, {}).get(9, "0:00:00"))
+                    if tnum is not None
+                    else 0
+                )
+                _dur_cache[key] = d
+            else:
+                _dur_cache[key] = 0
         return _dur_cache[key]
 
     def _move_extras(
@@ -2431,7 +2961,18 @@ def _rip_impl(
         route_to_review = bool(getattr(args, "rerip_review", False))
         proven_fallback_map: dict[Path, int] = {}
 
-        rips = split_chaptered_playall(args, rips, staging)
+        rips_before_split = list(rips)
+        setattr(args, "_playall_expected_episodes", item.expected_disc_episodes)
+        setattr(args, "_playall_season_median_s", season_median_s)
+        try:
+            rips = split_chaptered_playall(args, rips, staging)
+        finally:
+            if hasattr(args, "_playall_expected_episodes"):
+                delattr(args, "_playall_expected_episodes")
+            if hasattr(args, "_playall_season_median_s"):
+                delattr(args, "_playall_season_median_s")
+        before_set = set(rips_before_split)
+        split_episode_rips = [p for p in rips if p not in before_set]
         play_all = (
             set()
             if used_fallback
@@ -2439,15 +2980,59 @@ def _rip_impl(
                 info,
                 season_median_s=season_median_s,
                 protected_ids=item.expected_title_ids,
+                expected_disc_episodes=item.expected_disc_episodes or None,
             )
         )
-        episode_rips = [
-            p
-            for p in rips
-            if _src_dur_s(p) >= TV_MIN_DUR_S
-            and title_num_from_filename(p.name) not in play_all
-        ]
-        extras_rips = [p for p in rips if _src_dur_s(p) < TV_MIN_DUR_S]
+        if split_episode_rips:
+            protected_tids = set(item.expected_title_ids or ())
+            split_set = set(split_episode_rips)
+            episode_rips = list(split_episode_rips)
+            extras_rips = []
+            for p in rips:
+                if p in split_set:
+                    continue
+                tnum = title_num_from_filename(p.name)
+                tlabel = f"t{tnum:02d}" if tnum is not None else p.name
+                if tnum in protected_tids:
+                    episode_rips.append(p)
+                    continue
+                pd = _src_dur_s(p)
+                if pd < TV_MIN_DUR_S:
+                    extras_rips.append(p)
+                    continue
+                dup_of = next(
+                    (
+                        ep
+                        for ep in split_episode_rips
+                        if abs(_src_dur_s(ep) - pd) <= ALT_DEDUP_DUR_TOL_S
+                        and _alt_playlist_duplicate(str(ep), str(p), pd)
+                    ),
+                    None,
+                )
+                if dup_of is not None:
+                    print(
+                        f"{C.YLW}  dedup: {tlabel} duplicates split play-all episode "
+                        f"({dup_of.name}) - dropping from episodes.{C.R}"
+                    )
+                    append_log(
+                        args,
+                        f"ALTDUP {item.title} S{item.season:02d}D{disc_n} "
+                        f"{tlabel} == {dup_of.name} (dropped after play-all split)",
+                    )
+                else:
+                    print(
+                        f"{C.YLW}  demote {tlabel} ({fmt_dur(pd)}) -> Extras: "
+                        f"non-play-all title alongside split Play-All.{C.R}"
+                    )
+                    extras_rips.append(p)
+        else:
+            episode_rips = [
+                p
+                for p in rips
+                if _src_dur_s(p) >= TV_MIN_DUR_S
+                and title_num_from_filename(p.name) not in play_all
+            ]
+            extras_rips = [p for p in rips if _src_dur_s(p) < TV_MIN_DUR_S]
 
         if used_fallback and not route_to_review and episode_rips:
             proven_fallback_map = resolve_fallback_title_mapping(
@@ -2817,7 +3402,9 @@ def _rip_impl(
 
         skipped_bad_episodes: list[dict] = []
         with season_dir_lock(target_dir, what="rename"):
-            start_ep = starting_ep(item, disc_n, state, target_dir=target_dir)
+            start_ep = starting_ep(
+                item, disc_n, state, target_dir=target_dir, episode_count=max(len(rips), 1)
+            )
             proposed = []
             use_exact_title_slots = bool(
                 skipped_bad_episode_records and not used_fallback and title_ids
@@ -3337,11 +3924,46 @@ def _write_exit_sentinel(
 ) -> None:
     if not state_path:
         return
+    target = Path(state_path + ".exit")
+    tmp_path: str | None = None
     try:
-        with open(state_path + ".exit", "w", encoding="utf-8") as fh:
-            json.dump(
-                {"exit_code": exit_code, "reason": reason, "ts": int(time.time())},
-                fh,
-            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=f".{target.name}.tmp.",
+            dir=str(target.parent),
+        )
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
+                json.dump(
+                    {"exit_code": exit_code, "reason": reason, "ts": int(time.time())},
+                    fh,
+                )
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        os.replace(tmp_path, str(target))
+        tmp_path = None
+        try:
+            dfd = os.open(str(target.parent), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
     except OSError:
-        pass
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass

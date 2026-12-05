@@ -624,20 +624,49 @@ def retire_staged_source(
     return True
 
 
+def _fsync_dir(directory: Path) -> None:
+    """Best-effort fsync of a parent directory after atomic rename."""
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
 def _copy_stream_with_sha256(
-    source_stream, output, *, chunk_size: int = 8 * 1024 * 1024
+    source_stream,
+    output,
+    *,
+    chunk_size: int = 8 * 1024 * 1024,
+    cancel_evt: threading.Event | None = None,
 ) -> tuple[str, int]:
-    """Stream `source_stream` into `output`, fsync, and return `(hex_sha256, bytes_written)`."""
+    """Stream `source_stream` into `output`, fchmod 0o644, fsync, and return `(hex_sha256, bytes_written)`."""
     digest = hashlib.sha256()
     written = 0
     while True:
+        if cancel_evt is not None and cancel_evt.is_set():
+            raise InterruptedError("copy cancelled")
         chunk = source_stream.read(chunk_size)
         if not chunk:
             break
+        if cancel_evt is not None and cancel_evt.is_set():
+            raise InterruptedError("copy cancelled")
         output.write(chunk)
         digest.update(chunk)
         written += len(chunk)
     output.flush()
+    try:
+        os.fchmod(output.fileno(), 0o644)
+    except OSError:
+        pass
     os.fsync(output.fileno())
     return digest.hexdigest(), written
 
@@ -755,6 +784,7 @@ def move_with_progress(
         raise
 
     done_evt = threading.Event()
+    cancel_evt = threading.Event()
     err_box: list[BaseException] = []
     copy_result: list[tuple[str, int]] = []
 
@@ -763,7 +793,9 @@ def move_with_progress(
             with os.fdopen(source_fd, "rb") as source_stream, os.fdopen(
                 partial_fd, "wb"
             ) as output:
-                copy_result.append(_copy_stream_with_sha256(source_stream, output))
+                copy_result.append(
+                    _copy_stream_with_sha256(source_stream, output, cancel_evt=cancel_evt)
+                )
         except BaseException as e:
             err_box.append(e)
         finally:
@@ -828,11 +860,15 @@ def move_with_progress(
             os.replace(partial, dst)
         else:
             _atomic_rename_noreplace(partial, dst)
+        _fsync_dir(dst.parent)
         published = True
 
         if retire_source:
             retire_staged_source(src, source_identity, dst=dst, allow_missing=True)
     except BaseException:
+        cancel_evt.set()
+        if t.is_alive():
+            t.join(timeout=5)
         if monitor_fd is not None:
             try:
                 os.close(monitor_fd)
@@ -1030,6 +1066,7 @@ def move_with_progress_noclobber(
         raise
 
     done_evt = threading.Event()
+    cancel_evt = threading.Event()
     err_box: list[BaseException] = []
     copy_result: list[tuple[str, int]] = []
 
@@ -1038,7 +1075,9 @@ def move_with_progress_noclobber(
             with os.fdopen(source_fd, "rb") as source_stream, os.fdopen(
                 partial_fd, "wb"
             ) as output:
-                copy_result.append(_copy_stream_with_sha256(source_stream, output))
+                copy_result.append(
+                    _copy_stream_with_sha256(source_stream, output, cancel_evt=cancel_evt)
+                )
         except BaseException as exc:
             err_box.append(exc)
         finally:
@@ -1112,6 +1151,7 @@ def move_with_progress_noclobber(
                         f"TV slot claim ownership changed: {claim_path}"
                     )
             _atomic_rename_noreplace(partial, dst)
+            _fsync_dir(dst.parent)
             published = True
             if claim_path is not None:
                 _remove_zero_placeholder(claim_path, placeholder_identity)
@@ -1125,6 +1165,9 @@ def move_with_progress_noclobber(
                     f"at {dst}: {exc}"
                 ) from exc
     except BaseException:
+        cancel_evt.set()
+        if t.is_alive():
+            t.join(timeout=5)
         if monitor_fd is not None:
             try:
                 os.close(monitor_fd)
@@ -1464,6 +1507,7 @@ def starting_ep(
     disc_n: int,
     state: dict,
     target_dir: Path | None = None,
+    episode_count: int = 1,
 ) -> int:
     """Compute the starting episode number for a TV disc (respecting contracts & claims)."""
     if item.type == "tv-season" and item.expected_disc_episodes > 0:
@@ -1509,7 +1553,8 @@ def starting_ep(
                         ep_num = int(m.group(1))
                         occupied.add(ep_num)
                         highest = max(highest, ep_num)
-            if state_based in occupied:
+            span = max(1, int(episode_count or 1))
+            if any(ep in occupied for ep in range(state_based, state_based + span)):
                 return highest + 1
         except (OSError, RuntimeError):
             pass
@@ -1539,9 +1584,13 @@ def _title_complete(staged: Path, info: dict) -> bool:
     act_dur = ffprobe_dur_s(str(staged))
     dur_ok = exp_dur > 0 and act_dur >= exp_dur - 3
     size_ok = exp_bytes > 0 and act_bytes >= exp_bytes * 0.97
-    if exp_dur == 0 and exp_bytes == 0:
-        return act_dur > 0
-    return dur_ok or size_ok
+    if exp_dur > 0 and exp_bytes > 0:
+        return dur_ok and size_ok
+    if exp_dur > 0:
+        return dur_ok
+    if exp_bytes > 0:
+        return size_ok
+    return act_dur > 0
 
 
 def _salvage_and_fail(

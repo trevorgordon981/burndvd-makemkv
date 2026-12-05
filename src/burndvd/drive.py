@@ -7,6 +7,7 @@ import contextvars
 import fcntl
 import json
 import os
+import plistlib
 import queue
 import re
 import shutil
@@ -49,6 +50,10 @@ _DUMMY_KEYCHECK_DISC_IDX = 9999
 
 class DriveSlotConflictError(RuntimeError):
     """Raised when a MakeMKV `disc:N` slot belongs to another busy/foreign drive."""
+
+
+class DiscVolumeMismatchError(DriveSlotConflictError):
+    """Raised when the targeted physical drive holds a disc whose volume contradicts `expected_volume`."""
 
 
 class ResolvedMakemkvDevice(str):
@@ -117,7 +122,60 @@ def _disc_lock_dir(lock_dir: Path | None = None) -> Path:
     env_dir = os.environ.get("BURNDVD_LOCK_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
+    cache_dir = os.environ.get("BURNDVD_CACHE_DIR", "").strip()
+    if cache_dir:
+        return Path(cache_dir) / "locks"
     return Path.home() / ".cache" / "burndvd" / "locks"
+
+
+@contextlib.contextmanager
+def makemkv_bus_enum_lock(
+    *,
+    timeout: float = 15.0,
+    lock_dir: Path | None = None,
+):
+    """Short-lived cross-process flock around `makemkvcon info list` bus scans."""
+    base = _disc_lock_dir(lock_dir)
+    lock_path = base / "makemkv-bus-enum.lock"
+    fd: int | None = None
+    acquired = False
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = None
+    try:
+        yield acquired
+    finally:
+        if fd is not None:
+            if acquired:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 _HELD_SLOT_LOCKS_VAR: contextvars.ContextVar[dict[Path, list] | None] = (
@@ -126,6 +184,50 @@ _HELD_SLOT_LOCKS_VAR: contextvars.ContextVar[dict[Path, list] | None] = (
 _SESSION_DRIVE_CACHE_VAR: contextvars.ContextVar[dict[tuple, dict] | None] = (
     contextvars.ContextVar("burndvd_session_drive_cache", default=None)
 )
+_AUTO_UNMOUNTED_NODES_VAR: contextvars.ContextVar[set[str] | None] = (
+    contextvars.ContextVar("burndvd_auto_unmounted_nodes", default=None)
+)
+_AUTO_UNMOUNTED_NODES_FALLBACK: set[str] = set()
+_AUTO_UNMOUNTED_LOCK = threading.Lock()
+
+
+def _record_auto_unmounted_node(disk_node: str | None) -> None:
+    norm = _normalize_device_node(disk_node)
+    if not norm:
+        return
+    scoped = _AUTO_UNMOUNTED_NODES_VAR.get()
+    if scoped is not None:
+        scoped.add(norm)
+    else:
+        with _AUTO_UNMOUNTED_LOCK:
+            _AUTO_UNMOUNTED_NODES_FALLBACK.add(norm)
+
+
+def _clear_auto_unmounted_node(disk_node: str | None = None) -> None:
+    scoped = _AUTO_UNMOUNTED_NODES_VAR.get()
+    if disk_node is None:
+        if scoped is not None:
+            scoped.clear()
+        else:
+            with _AUTO_UNMOUNTED_LOCK:
+                _AUTO_UNMOUNTED_NODES_FALLBACK.clear()
+        return
+    norm = _normalize_device_node(disk_node)
+    if not norm:
+        return
+    if scoped is not None:
+        scoped.discard(norm)
+    else:
+        with _AUTO_UNMOUNTED_LOCK:
+            _AUTO_UNMOUNTED_NODES_FALLBACK.discard(norm)
+
+
+def _get_auto_unmounted_nodes() -> list[str]:
+    scoped = _AUTO_UNMOUNTED_NODES_VAR.get()
+    if scoped is not None:
+        return sorted(scoped)
+    with _AUTO_UNMOUNTED_LOCK:
+        return sorted(_AUTO_UNMOUNTED_NODES_FALLBACK)
 
 
 @contextlib.contextmanager
@@ -133,9 +235,11 @@ def slot_lock_scope():
     """Isolate re-entrant `disc_slot_lock` ownership and verified binding cache to a session."""
     lock_token = _HELD_SLOT_LOCKS_VAR.set({})
     cache_token = _SESSION_DRIVE_CACHE_VAR.set({})
+    unmount_token = _AUTO_UNMOUNTED_NODES_VAR.set(set())
     try:
         yield
     finally:
+        _AUTO_UNMOUNTED_NODES_VAR.reset(unmount_token)
         _SESSION_DRIVE_CACHE_VAR.reset(cache_token)
         _HELD_SLOT_LOCKS_VAR.reset(lock_token)
 
@@ -280,6 +384,9 @@ def _drive_claims_dir(claim_dir: Path | None = None) -> Path:
     env_dir = os.environ.get("BURNDVD_CLAIM_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
+    cache_dir = os.environ.get("BURNDVD_CACHE_DIR", "").strip()
+    if cache_dir:
+        return Path(cache_dir) / "drive-claims"
     return Path.home() / ".cache" / "burndvd" / "drive-claims"
 
 
@@ -289,6 +396,9 @@ def drive_identity_map_path(map_path: str | Path | None = None) -> Path:
     env_path = os.environ.get(IDENTITY_MAP_ENV, "").strip()
     if env_path:
         return Path(env_path)
+    cache_dir = os.environ.get("BURNDVD_CACHE_DIR", "").strip()
+    if cache_dir:
+        return Path(cache_dir) / "drive-identity-map.json"
     return Path.home() / ".cache" / "burndvd" / "drive-identity-map.json"
 
 
@@ -438,6 +548,83 @@ def _lookup_optical_serial_from_identity_map(
     return None
 
 
+def _lookup_usb_serial_from_identity_map(
+    *,
+    optical_serial: str | None = None,
+    device_node: str | None = None,
+    map_path: str | Path | None = None,
+) -> str | None:
+    entries = load_drive_identity_map(map_path)
+    if not entries:
+        return None
+    norm_opt = _normalize_drive_serial(optical_serial)
+    norm_dev = _normalize_device_node(device_node)
+    bsd_name = norm_dev.removeprefix("/dev/") if norm_dev else None
+    if norm_opt:
+        for e in entries:
+            if _normalize_drive_serial(str(e.get("optical_serial") or "")) == norm_opt:
+                usb = _normalize_drive_serial(str(e.get("usb_serial") or ""))
+                if usb:
+                    return usb
+    if bsd_name:
+        for e in entries:
+            if str(e.get("bsd_name") or "").strip() == bsd_name:
+                usb = _normalize_drive_serial(str(e.get("usb_serial") or ""))
+                if usb:
+                    return usb
+    return None
+
+
+def _lookup_device_node_from_identity_map(
+    *,
+    optical_serial: str | None = None,
+    usb_serial: str | None = None,
+    map_path: str | Path | None = None,
+) -> str | None:
+    entries = load_drive_identity_map(map_path)
+    if not entries:
+        return None
+    norm_opt = _normalize_drive_serial(optical_serial)
+    norm_usb = _normalize_drive_serial(usb_serial)
+    if norm_opt:
+        for e in entries:
+            if _normalize_drive_serial(str(e.get("optical_serial") or "")) == norm_opt:
+                node = _normalize_device_node(
+                    str(e.get("device_node") or e.get("bsd_name") or "")
+                )
+                if node:
+                    return node
+    if norm_usb:
+        for e in entries:
+            if _normalize_drive_serial(str(e.get("usb_serial") or "")) == norm_usb:
+                node = _normalize_device_node(
+                    str(e.get("device_node") or e.get("bsd_name") or "")
+                )
+                if node:
+                    return node
+    return None
+
+
+def _remember_resolved_drive_identity(
+    target, resolved: ResolvedMakemkvDevice | None
+) -> None:
+    """Persist verified optical serial & live BSD node onto an args namespace."""
+    if target is None or isinstance(target, str):
+        return
+    if not isinstance(resolved, ResolvedMakemkvDevice):
+        return
+    if resolved.serial:
+        try:
+            setattr(target, "_resolved_drive_serial", resolved.serial)
+        except (AttributeError, TypeError):
+            pass
+    if resolved.device_node:
+        try:
+            setattr(target, "_resolved_device_node", resolved.device_node)
+        except (AttributeError, TypeError):
+            pass
+
+
 def _write_0600_text(path: Path, text: str) -> None:
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -448,6 +635,20 @@ def _write_0600_text(path: Path, text: str) -> None:
         os.chmod(path, 0o600)
     except OSError:
         pass
+
+
+def is_pinned_drive_target(
+    target=None,
+    *,
+    device_node: str | None = None,
+    drive_serial: str | None = None,
+    usb_serial: str | None = None,
+) -> bool:
+    """Return True when the run is pinned by immutable physical drive identity (serial, USB serial, or /dev/diskN)."""
+    _, exp_dev = _explicit_drive_target(target, device_node=device_node)
+    exp_ser = _normalize_drive_serial(_explicit_drive_serial(target, drive_serial=drive_serial))
+    exp_usb = _normalize_drive_serial(_explicit_usb_serial(target, usb_serial=usb_serial))
+    return bool(exp_dev or exp_ser or exp_usb)
 
 
 @contextlib.contextmanager
@@ -461,6 +662,7 @@ def pid_drive_claim(
     usb_serial: str | None = None,
     volume: str | None = None,
     state_path: str | Path | None = None,
+    include_disc: bool = True,
 ):
     """Maintain a live 0600 `pid-<pid>.claim/` directory under `~/.cache/burndvd/drive-claims/`.
 
@@ -509,7 +711,13 @@ def pid_drive_claim(
         except OSError:
             pass
         _write_0600_text(cpath / "pid", str(os.getpid()))
-        _write_0600_text(cpath / "disc", str(idx))
+        if include_disc:
+            _write_0600_text(cpath / "disc", str(idx))
+        else:
+            try:
+                (cpath / "disc").unlink(missing_ok=True)
+            except OSError:
+                pass
         if res_dev:
             _write_0600_text(cpath / "dev", res_dev)
         if res_ser:
@@ -528,6 +736,204 @@ def pid_drive_claim(
         shutil.rmtree(cpath, ignore_errors=True)
 
 
+def _resolve_makemkv_owner_optical_serial(
+    mkv_pid: int,
+    *,
+    parent_of: dict[int, int],
+    cmd_of: dict[int, str],
+    claim_dir: Path | None = None,
+) -> str | None:
+    """Trace a `makemkvcon` PID up its parent/ancestor chain to its verified `pid-*.claim` optical serial."""
+    cdir = _drive_claims_dir(claim_dir)
+    if not cdir.is_dir():
+        return None
+
+    ancestors: list[int] = []
+    anc_states: set[str] = set()
+    cur = parent_of.get(mkv_pid, 0)
+    seen: set[int] = {mkv_pid}
+    while cur > 1 and cur not in seen and len(ancestors) < 16:
+        seen.add(cur)
+        ancestors.append(cur)
+        anc_cmd = cmd_of.get(cur, "")
+        if anc_cmd and _RIPQUEUE_PROC_RE.search(anc_cmd):
+            st = _state_from_cmd(anc_cmd)
+            if st:
+                anc_states.add(os.path.normpath(st))
+        cur = parent_of.get(cur, 0)
+
+    def _optical_serial_from_claim_dir(entry: Path) -> str | None:
+        c_dev = _normalize_device_node(_read_claim_text(entry / "dev"))
+        c_ser = _normalize_drive_serial(_read_claim_text(entry / "serial"))
+        c_usb = _normalize_drive_serial(_read_claim_text(entry / "usb_serial"))
+        if c_ser and not _looks_like_usb_bridge_serial(c_ser):
+            return c_ser
+        if c_ser and _looks_like_usb_bridge_serial(c_ser):
+            mapped = _lookup_optical_serial_from_identity_map(usb_serial=c_ser, device_node=c_dev)
+            if mapped and not _looks_like_usb_bridge_serial(mapped):
+                return mapped
+        if c_usb:
+            mapped = _lookup_optical_serial_from_identity_map(usb_serial=c_usb, device_node=c_dev)
+            if mapped and not _looks_like_usb_bridge_serial(mapped):
+                return mapped
+        return None
+
+    for anc_pid in ancestors:
+        pclaim = cdir / f"pid-{anc_pid}.claim"
+        if pclaim.is_dir():
+            opt = _optical_serial_from_claim_dir(pclaim)
+            if opt:
+                return opt
+
+    if not ancestors and not anc_states:
+        return None
+
+    anc_set = set(ancestors)
+    try:
+        entries = sorted(cdir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.is_dir() or not entry.name.endswith(".claim"):
+            continue
+        pid_txt = _read_claim_text(entry / "pid")
+        c_pid = int(pid_txt) if pid_txt.isdigit() else None
+        c_state = _read_claim_text(entry / "state")
+        matched = (c_pid is not None and c_pid in anc_set) or (
+            bool(c_state) and os.path.normpath(c_state) in anc_states
+        )
+        if not matched:
+            continue
+        opt = _optical_serial_from_claim_dir(entry)
+        if opt:
+            return opt
+    return None
+
+
+def _active_process_tree() -> tuple[dict[int, int], dict[int, str]]:
+    """Return `(parent_of, cmd_of)` maps from `ps -Ao pid=,ppid=,args=` (best-effort)."""
+    try:
+        r = subprocess.run(
+            ["ps", "-Ao", "pid=,ppid=,args="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return {}, {}
+    if r.returncode != 0:
+        return {}, {}
+    parent_of: dict[int, int] = {}
+    cmd_of: dict[int, str] = {}
+    for line in (r.stdout or "").splitlines():
+        m = re.match(r"^\s*(\d+)\s+(\d+)\s+(.+)$", line)
+        if not m:
+            continue
+        pid_i, ppid_i, cmd = int(m.group(1)), int(m.group(2)), m.group(3).strip()
+        parent_of[pid_i] = ppid_i
+        cmd_of[pid_i] = cmd
+    return parent_of, cmd_of
+
+
+def _active_foreign_makemkv_on_slot(
+    slot_idx: int,
+    *,
+    exclude_pids: set[int] | None = None,
+    verified_row_serial: str | None = None,
+    claim_dir: Path | None = None,
+) -> bool:
+    """Return True iff a foreign `makemkvcon` (excluding `info list`) conflicts on `disc:<slot_idx>`.
+
+    When `verified_row_serial` is supplied (MakeMKV live `DRV:` enumeration proves `disc:<slot_idx>`
+    belongs to our immutable optical serial), each matching foreign `makemkvcon` is traced up its
+    parent/ancestor chain to its `pid-*.claim` optical serial:
+    - If proven to belong to a DIFFERENT physical optical serial, it already holds its open kernel
+      handle to that other drive before MakeMKV renumbered -> does NOT conflict.
+    - If SAME optical serial, unknown/missing parent claim, or unverified serial -> FAIL CLOSED (True).
+    """
+    excl = exclude_pids or set()
+    verified_ser_norm = _normalize_drive_serial(verified_row_serial)
+    verified_ser_cf = (
+        verified_ser_norm.casefold()
+        if (verified_ser_norm and not _looks_like_usb_bridge_serial(verified_ser_norm))
+        else None
+    )
+    matching_pids: list[int] = []
+    for proc_pid, cmd in _active_process_lines():
+        if proc_pid in excl:
+            continue
+        if _MAKEMKV_PROC_RE.search(cmd) and not re.search(r"\binfo\s+list\b", cmd):
+            dm = _MAKEMKV_DISC_RE.search(cmd)
+            if dm and int(dm.group(1)) == slot_idx:
+                if verified_ser_cf is None:
+                    return True
+                matching_pids.append(proc_pid)
+    if not matching_pids:
+        return False
+    parent_of, cmd_of = _active_process_tree()
+    for mkv_pid in matching_pids:
+        owner_opt_ser = _resolve_makemkv_owner_optical_serial(
+            mkv_pid,
+            parent_of=parent_of,
+            cmd_of=cmd_of,
+            claim_dir=claim_dir,
+        )
+        if owner_opt_ser and owner_opt_ser.casefold() != verified_ser_cf:
+            continue
+        return True
+    return False
+
+
+def _read_locked_slot_holder(
+    slot_idx: int,
+    *,
+    lock_dir: Path | None = None,
+) -> dict[str, object] | None:
+    """If another process holds an OS flock on `disc-<slot_idx>.lock`, return parsed holder metadata."""
+    base = _disc_lock_dir(lock_dir)
+    slot_lock_path = base / f"disc-{slot_idx}.lock"
+    if not slot_lock_path.exists():
+        return None
+    held = _HELD_SLOT_LOCKS_VAR.get() or {}
+    if slot_lock_path.resolve() in held and held[slot_lock_path.resolve()][1] > 0:
+        return None
+    try:
+        fh = open(slot_lock_path, "r+", encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fh.seek(0)
+            raw = fh.read().strip()
+            pid_val: int | None = None
+            serials: list[str] = []
+            devs: list[str] = []
+            for tok in raw.split():
+                if tok.startswith("pid=") and tok[4:].isdigit():
+                    pid_val = int(tok[4:])
+                elif tok.startswith("serial="):
+                    serials.extend(
+                        s.strip() for s in tok[7:].split(",") if s.strip()
+                    )
+                elif tok.startswith("dev="):
+                    devs.extend(
+                        d.strip() for d in tok[4:].split(",") if d.strip()
+                    )
+            return {"pid": pid_val, "serials": serials, "devs": devs, "raw": raw}
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return None
+    finally:
+        try:
+            fh.close()
+        except OSError:
+            pass
+
+
 def _has_foreign_slot_claim(
     slot_idx: int,
     *,
@@ -537,69 +943,153 @@ def _has_foreign_slot_claim(
     exclude_state: str | None = None,
     exclude_pid: int | None = None,
     claim_dir: Path | None = None,
+    verified_row_serial: str | None = None,
+    lock_dir: Path | None = None,
 ) -> bool:
-    """Fast filesystem-only check for a live foreign drive-claim conflicting with `slot_idx`."""
+    """Check for a live foreign drive-claim or OS slot lock conflicting with `slot_idx`.
+
+    Serial-aware belt-and-suspenders: when `verified_row_serial` is supplied (MakeMKV
+    live `DRV:` enumeration proves `disc:<slot_idx>` belongs to our immutable optical
+    mechanism serial), a foreign sibling holding a stale startup guess for a *different*
+    optical serial does NOT block the true serial owner unless a foreign `makemkvcon` is
+    actively running on `disc:<slot_idx>`. Conversely, a foreign claim/lock with the SAME
+    serial, unknown serial, or active `makemkvcon` on `disc:<slot_idx>` always fails closed.
+    """
     cdir = _drive_claims_dir(claim_dir)
-    if not cdir.is_dir():
-        return False
     norm_excl_node = _normalize_device_node(exclude_device_node)
     excl_serial_cf = (exclude_serial or "").strip().casefold() or None
     excl_usb_cf = (exclude_usb_serial or "").strip().casefold() or None
     norm_excl_state = os.path.normpath(exclude_state) if exclude_state else None
+    verified_ser_norm = _normalize_drive_serial(verified_row_serial)
+    verified_ser_cf = verified_ser_norm.casefold() if verified_ser_norm else None
+
     self_pids = {os.getpid()}
     ppid = os.getppid()
     if ppid > 1:
         self_pids.add(ppid)
     if exclude_pid is not None:
         self_pids.add(exclude_pid)
+    family_loaded = False
 
-    try:
-        entries = sorted(cdir.iterdir(), key=lambda p: p.name)
-    except OSError:
-        return False
-    for entry in entries:
-        if not entry.is_dir() or not entry.name.endswith(".claim"):
-            continue
-        pid_txt = _read_claim_text(entry / "pid")
-        c_pid = int(pid_txt) if pid_txt.isdigit() else None
-        if c_pid is None or not _pid_is_alive(c_pid):
-            continue
-        c_state = _read_claim_text(entry / "state")
-        if c_state and is_state_drive_released(c_state):
-            continue
-        c_dev = _normalize_device_node(_read_claim_text(entry / "dev"))
-        c_serial = _read_claim_text(entry / "serial")
-        c_disc = _parse_disc_idx_text(_read_claim_text(entry / "disc"))
+    def _ensure_family_pids() -> set[int]:
+        nonlocal family_loaded
+        if not family_loaded:
+            self_pids.update(_self_family_pids(exclude_pid=exclude_pid))
+            family_loaded = True
+        return self_pids
 
-        stem = entry.name[: -len(".claim")]
-        if stem.startswith("dev-") and c_dev is None:
-            c_dev = _normalize_device_node(stem[len("dev-") :])
-        elif stem.startswith("serial-") and not c_serial:
-            c_serial = stem[len("serial-") :].strip()
-        elif stem.startswith("disc-") and c_disc is None:
-            c_disc = _parse_disc_idx_text(stem[len("disc-") :])
+    if cdir.is_dir():
+        try:
+            entries = sorted(cdir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.is_dir() or not entry.name.endswith(".claim"):
+                continue
+            pid_txt = _read_claim_text(entry / "pid")
+            c_pid = int(pid_txt) if pid_txt.isdigit() else None
+            if c_pid is None or not _pid_is_alive(c_pid):
+                continue
+            c_state = _read_claim_text(entry / "state")
+            if c_state and is_state_drive_released(c_state):
+                continue
+            c_dev = _normalize_device_node(_read_claim_text(entry / "dev"))
+            c_serial = _read_claim_text(entry / "serial")
+            c_disc = _parse_disc_idx_text(_read_claim_text(entry / "disc"))
 
-        is_self = False
-        if (
-            norm_excl_state
-            and c_state
-            and os.path.normpath(c_state) == norm_excl_state
-        ):
-            is_self = True
-        if c_pid in self_pids:
-            is_self = True
-        if norm_excl_node and c_dev and c_dev == norm_excl_node:
-            is_self = True
-        c_usb_serial = _read_claim_text(entry / "usb_serial")
-        if excl_serial_cf and c_serial and c_serial.casefold() == excl_serial_cf:
-            is_self = True
-        if excl_usb_cf and c_usb_serial and c_usb_serial.casefold() == excl_usb_cf:
-            is_self = True
-        if is_self:
-            continue
+            stem = entry.name[: -len(".claim")]
+            if stem.startswith("dev-") and c_dev is None:
+                c_dev = _normalize_device_node(stem[len("dev-") :])
+            elif stem.startswith("serial-") and not c_serial:
+                c_serial = stem[len("serial-") :].strip()
+            elif stem.startswith("disc-") and c_disc is None:
+                c_disc = _parse_disc_idx_text(stem[len("disc-") :])
 
-        if c_disc == slot_idx and c_disc != _DUMMY_KEYCHECK_DISC_IDX:
+            if c_disc != slot_idx or c_disc == _DUMMY_KEYCHECK_DISC_IDX:
+                continue
+
+            is_self = False
+            if (
+                norm_excl_state
+                and c_state
+                and os.path.normpath(c_state) == norm_excl_state
+            ):
+                is_self = True
+            if c_pid in self_pids or (not is_self and c_pid in _ensure_family_pids()):
+                is_self = True
+            c_usb_serial = _read_claim_text(entry / "usb_serial")
+            claim_opt_ser = _normalize_drive_serial(c_serial)
+            if claim_opt_ser and _looks_like_usb_bridge_serial(claim_opt_ser):
+                mapped = _lookup_optical_serial_from_identity_map(
+                    usb_serial=claim_opt_ser, device_node=c_dev
+                )
+                if mapped:
+                    claim_opt_ser = mapped
+            elif not claim_opt_ser and c_usb_serial:
+                claim_opt_ser = _lookup_optical_serial_from_identity_map(
+                    usb_serial=c_usb_serial, device_node=c_dev
+                )
+
+            distinct_foreign_state = bool(
+                norm_excl_state
+                and c_state
+                and os.path.normpath(c_state) != norm_excl_state
+            )
+            if not is_self and not distinct_foreign_state and verified_ser_cf is None:
+                if norm_excl_node and c_dev and c_dev == norm_excl_node:
+                    is_self = True
+                if excl_serial_cf and c_serial and c_serial.casefold() == excl_serial_cf:
+                    is_self = True
+                if excl_usb_cf and c_usb_serial and c_usb_serial.casefold() == excl_usb_cf:
+                    is_self = True
+            if is_self:
+                continue
+
+            if verified_ser_cf is not None:
+                if (
+                    claim_opt_ser
+                    and claim_opt_ser.casefold() != verified_ser_cf
+                    and not _active_foreign_makemkv_on_slot(
+                        slot_idx,
+                        exclude_pids=_ensure_family_pids(),
+                        verified_row_serial=verified_ser_norm,
+                        claim_dir=claim_dir,
+                    )
+                ):
+                    continue
+                return True
+
             return True
+
+    if verified_ser_cf is not None:
+        holder = _read_locked_slot_holder(slot_idx, lock_dir=lock_dir)
+        if holder is not None:
+            h_pid = holder.get("pid")
+            if h_pid is None or (h_pid not in self_pids and h_pid not in _ensure_family_pids()):
+                h_serials_cf: set[str] = set()
+                for raw_s in holder.get("serials") or []:
+                    norm_s = _normalize_drive_serial(raw_s)
+                    if not norm_s:
+                        continue
+                    if _looks_like_usb_bridge_serial(norm_s):
+                        mapped = _lookup_optical_serial_from_identity_map(usb_serial=norm_s)
+                        if mapped:
+                            h_serials_cf.add(mapped.casefold())
+                            continue
+                    h_serials_cf.add(norm_s.casefold())
+                if (
+                    h_serials_cf
+                    and verified_ser_cf not in h_serials_cf
+                    and not _active_foreign_makemkv_on_slot(
+                        slot_idx,
+                        exclude_pids=_ensure_family_pids(),
+                        verified_row_serial=verified_ser_norm,
+                        claim_dir=claim_dir,
+                    )
+                ):
+                    return False
+                return True
+
     return False
 
 
@@ -663,6 +1153,7 @@ def disc_slot_lock(
     drive_serial: str | None = None,
     resolved_device_node: str | None = None,
     resolved_serial: str | None = None,
+    include_slot_lock: bool = True,
 ):
     """Acquire exclusive non-blocking OS flocks for a MakeMKV `disc:N` slot and physical drive.
 
@@ -697,10 +1188,23 @@ def disc_slot_lock(
         resolved_serial or getattr(device_spec, "serial", None)
     )
 
-    device_nodes = sorted({d for d in (exp_dev, res_dev) if d})
-    serials = sorted({s for s in (exp_serial, res_serial) if s})
+    exp_usb_ser = _normalize_drive_serial(_explicit_usb_serial(target))
+    mapped_opt_ser: str | None = None
+    if exp_serial and _looks_like_usb_bridge_serial(exp_serial):
+        mapped_opt_ser = _lookup_optical_serial_from_identity_map(
+            usb_serial=exp_serial, device_node=exp_dev or res_dev
+        )
+    elif exp_usb_ser and not exp_serial:
+        mapped_opt_ser = _lookup_optical_serial_from_identity_map(
+            usb_serial=exp_usb_ser, device_node=exp_dev or res_dev
+        )
 
-    lock_specs: list[tuple[str, Path]] = [(f"MakeMKV slot {device_spec}", slot_lock_path)]
+    device_nodes = sorted({d for d in (exp_dev, res_dev) if d})
+    serials = sorted({s for s in (exp_serial, res_serial, mapped_opt_ser) if s})
+
+    lock_specs: list[tuple[str, Path]] = []
+    if include_slot_lock or not (device_nodes or serials):
+        lock_specs.append((f"MakeMKV slot {device_spec}", slot_lock_path))
     for dev in device_nodes:
         dev_slug = dev.removeprefix("/dev/")
         lock_specs.append((f"physical drive {dev}", base / f"dev-{dev_slug}.lock"))
@@ -736,6 +1240,25 @@ def disc_slot_lock(
         ordered_specs.append((key, label, path))
 
     acquired: list[Path] = []
+    pid_claim_disc_path = _drive_claims_dir() / f"pid-{os.getpid()}.claim" / "disc"
+    prev_claim_disc: str | None = None
+    updated_claim_disc = False
+    my_opt_serials_cf = {
+        s.casefold()
+        for s in (exp_serial, res_serial, mapped_opt_ser)
+        if s and not _looks_like_usb_bridge_serial(s)
+    }
+    my_opt_serial_rep = next(
+        (
+            s
+            for s in (res_serial, exp_serial, mapped_opt_ser)
+            if s and not _looks_like_usb_bridge_serial(s)
+        ),
+        None,
+    )
+    has_physical_locks = bool(device_nodes or serials)
+    slot_lock_resolved = slot_lock_path.resolve()
+
     try:
         for key, label, lock_path in ordered_specs:
             entry = held.get(key)
@@ -745,24 +1268,56 @@ def disc_slot_lock(
                 continue
             fh = open(lock_path, "a+", encoding="utf-8")
             locked = False
+            skip_slot_lock = False
             try:
                 try:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     locked = True
                 except BlockingIOError as exc:
-                    invalidate_resolved_device_cache(
-                        slot=str(device_spec),
-                        lock_keys=[k for k, _, _ in ordered_specs],
-                    )
                     fh.seek(0)
                     holder = fh.read().strip() or "another active rip process"
-                    raise DriveSlotConflictError(
-                        f"{label} is already locked ({holder})"
-                    ) from exc
-                fh.seek(0)
-                fh.truncate()
-                fh.write(meta + "\n")
-                fh.flush()
+                    if (
+                        key == slot_lock_resolved
+                        and has_physical_locks
+                        and my_opt_serials_cf
+                        and my_opt_serial_rep
+                    ):
+                        holder_opt_cf: set[str] = set()
+                        for tok in holder.split():
+                            if tok.startswith("serial="):
+                                for raw_s in tok[7:].split(","):
+                                    ns = _normalize_drive_serial(raw_s)
+                                    if not ns:
+                                        continue
+                                    if _looks_like_usb_bridge_serial(ns):
+                                        mapped = _lookup_optical_serial_from_identity_map(usb_serial=ns)
+                                        if mapped and not _looks_like_usb_bridge_serial(mapped):
+                                            holder_opt_cf.add(mapped.casefold())
+                                    else:
+                                        holder_opt_cf.add(ns.casefold())
+                        if (
+                            holder_opt_cf
+                            and holder_opt_cf.isdisjoint(my_opt_serials_cf)
+                            and not _active_foreign_makemkv_on_slot(
+                                idx,
+                                exclude_pids=_self_family_pids(),
+                                verified_row_serial=my_opt_serial_rep,
+                            )
+                        ):
+                            skip_slot_lock = True
+                    if not skip_slot_lock:
+                        invalidate_resolved_device_cache(
+                            slot=str(device_spec),
+                            lock_keys=[k for k, _, _ in ordered_specs],
+                        )
+                        raise DriveSlotConflictError(
+                            f"{label} is already locked ({holder})"
+                        ) from exc
+                if not skip_slot_lock:
+                    fh.seek(0)
+                    fh.truncate()
+                    fh.write(meta + "\n")
+                    fh.flush()
             except BaseException:
                 if locked:
                     try:
@@ -771,6 +1326,9 @@ def disc_slot_lock(
                         pass
                 fh.close()
                 raise
+            if skip_slot_lock:
+                fh.close()
+                continue
             held[key] = [fh, 1]
             acquired.append(key)
         if (
@@ -818,8 +1376,29 @@ def disc_slot_lock(
                     lock_keys=acquired_keys,
                     preserve_existing_locks=True,
                 )
+        slot_lock_key = slot_lock_path.resolve()
+        slot_lock_newly_acquired = (
+            slot_lock_key in acquired
+            and held.get(slot_lock_key, [None, 0])[1] == 1
+        )
+        if slot_lock_newly_acquired and pid_claim_disc_path.parent.is_dir():
+            try:
+                if pid_claim_disc_path.exists():
+                    prev_claim_disc = pid_claim_disc_path.read_text(encoding="utf-8")
+                _write_0600_text(pid_claim_disc_path, str(idx))
+                updated_claim_disc = True
+            except OSError:
+                pass
         yield slot_lock_path
     finally:
+        if updated_claim_disc and pid_claim_disc_path.parent.is_dir():
+            try:
+                if prev_claim_disc is not None:
+                    _write_0600_text(pid_claim_disc_path, prev_claim_disc.strip())
+                else:
+                    pid_claim_disc_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         released_keys: list[Path] = []
         for key in reversed(acquired):
             entry = held.get(key)
@@ -1425,7 +2004,8 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
     if exp_node is None and raw_exp_serial is None and exp_usb_serial is None and not exp_vol:
         return device
 
-    # Translate USB bridge serial -> known optical mechanism serial via shared identity map
+    # Enrich immutable optical serial FIRST (zero optical I/O):
+    # 1) Translate USB bridge serial / device node via shared drive-identity-map.json
     exp_serial = raw_exp_serial
     mapped_optical_serial: str | None = None
     if raw_exp_serial is not None:
@@ -1438,12 +2018,45 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
         elif _looks_like_usb_bridge_serial(raw_exp_serial):
             if exp_usb_serial is None:
                 exp_usb_serial = raw_exp_serial
-    if exp_usb_serial is not None and mapped_optical_serial is None:
+    if (exp_usb_serial is not None or exp_node is not None) and mapped_optical_serial is None:
         mapped_optical_serial = _lookup_optical_serial_from_identity_map(
             usb_serial=exp_usb_serial, device_node=exp_node
         )
-    if exp_serial is None and mapped_optical_serial is not None:
+    if (exp_serial is None or _looks_like_usb_bridge_serial(exp_serial)) and mapped_optical_serial is not None:
         exp_serial = mapped_optical_serial
+
+    # 2) If optical serial is still absent or a USB bridge serial, consult macOS IORegistry
+    #    (pure kernel registry read, zero optical I/O) before invoking makemkvcon.
+    if (
+        (exp_serial is None or _looks_like_usb_bridge_serial(exp_serial))
+        and (exp_usb_serial is not None or exp_node is not None)
+    ):
+        ioreg_opt_pre: str | None = None
+        ioreg_usb_pre: str | None = None
+        for irow in _ioreg_optical_drives():
+            i_opt = _normalize_drive_serial(irow.get("optical_serial"))
+            i_usb = _normalize_drive_serial(irow.get("usb_serial"))
+            i_node = _normalize_device_node(irow.get("device_node"))
+            if exp_usb_serial and i_usb and i_usb == exp_usb_serial:
+                if i_opt:
+                    ioreg_opt_pre = i_opt
+                ioreg_usb_pre = i_usb
+                break
+            if exp_node and i_node and i_node == exp_node:
+                if i_opt and ioreg_opt_pre is None:
+                    ioreg_opt_pre = i_opt
+                if i_usb and ioreg_usb_pre is None:
+                    ioreg_usb_pre = i_usb
+        if ioreg_usb_pre and exp_usb_serial is None:
+            exp_usb_serial = ioreg_usb_pre
+        if ioreg_opt_pre:
+            exp_serial = ioreg_opt_pre
+        elif exp_usb_serial and (exp_serial is None or _looks_like_usb_bridge_serial(exp_serial)):
+            mapped_from_ioreg_usb = _lookup_optical_serial_from_identity_map(
+                usb_serial=exp_usb_serial, device_node=exp_node
+            )
+            if mapped_from_ioreg_usb:
+                exp_serial = mapped_from_ioreg_usb
 
     makemkvcon = getattr(args, "makemkvcon", None) or DEFAULT_MAKEMKVCON
     lock_dir = _disc_lock_dir().resolve()
@@ -1464,37 +2077,80 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
             lock_dir=lock_dir,
         )
         if cached is not None:
+            _remember_resolved_drive_identity(args, cached)
             return cached
 
     drives: list[dict] = []
     used_noscan_fallback = False
-    try:
-        r = subprocess.run(
-            [makemkvcon, "-r", "info", "list"],
-            capture_output=True,
-            text=True,
-            timeout=45,
-        )
-        if r.returncode == 0 or (r.stdout or "").strip():
-            drives = parse_makemkv_drives(r.stdout or "")
-    except (subprocess.TimeoutExpired, OSError):
-        drives = []
+    known_optical_serial = bool(exp_serial and not _looks_like_usb_bridge_serial(exp_serial))
+    with makemkv_bus_enum_lock(lock_dir=lock_dir):
+        if known_optical_serial:
+            # Serial-first fast path (~0.1s, zero optical I/O, exact same DRV:N index space as
+            # `makemkvcon --noscan info/mkv disc:N`, never stalls against busy ripping drives).
+            ns_drives: list[dict] = []
+            try:
+                r_ns = subprocess.run(
+                    [makemkvcon, "-r", "--noscan", "info", "list"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if r_ns.returncode == 0 or (r_ns.stdout or "").strip():
+                    ns_drives = parse_makemkv_drives(r_ns.stdout or "")
+            except (subprocess.TimeoutExpired, OSError):
+                ns_drives = []
 
-    if not drives:
-        try:
-            r_ns = subprocess.run(
-                [makemkvcon, "-r", "--noscan", "info", "list"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if r_ns.returncode == 0 or (r_ns.stdout or "").strip():
-                ns_drives = parse_makemkv_drives(r_ns.stdout or "")
-                if ns_drives:
+            ns_serial_hits = [
+                d
+                for d in ns_drives
+                if d.get("serial") and d["serial"].casefold() == exp_serial.casefold()
+            ]
+            if len(ns_serial_hits) == 1:
+                drives = ns_drives
+                used_noscan_fallback = True
+            else:
+                try:
+                    r = subprocess.run(
+                        [makemkvcon, "-r", "info", "list"],
+                        capture_output=True,
+                        text=True,
+                        timeout=45,
+                    )
+                    if r.returncode == 0 or (r.stdout or "").strip():
+                        drives = parse_makemkv_drives(r.stdout or "")
+                except (subprocess.TimeoutExpired, OSError):
+                    drives = []
+                if not drives and ns_drives:
                     drives = ns_drives
                     used_noscan_fallback = True
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+        else:
+            try:
+                r = subprocess.run(
+                    [makemkvcon, "-r", "info", "list"],
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+                if r.returncode == 0 or (r.stdout or "").strip():
+                    drives = parse_makemkv_drives(r.stdout or "")
+            except (subprocess.TimeoutExpired, OSError):
+                drives = []
+
+            if not drives:
+                try:
+                    r_ns = subprocess.run(
+                        [makemkvcon, "-r", "--noscan", "info", "list"],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    if r_ns.returncode == 0 or (r_ns.stdout or "").strip():
+                        ns_drives = parse_makemkv_drives(r_ns.stdout or "")
+                        if ns_drives:
+                            drives = ns_drives
+                            used_noscan_fallback = True
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
 
     if drives:
         id_updates: list[dict[str, object]] = []
@@ -1517,7 +2173,15 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
 
     excl_state_val = getattr(args, "state", None) if not isinstance(args, str) else None
 
-    def _slot_has_foreign_claim(slot_idx: int) -> bool:
+    def _slot_has_foreign_claim(slot_idx: int, row: dict | None = None) -> bool:
+        verified_row_serial: str | None = None
+        if (
+            row is not None
+            and exp_serial is not None
+            and row.get("serial")
+            and row["serial"].casefold() == exp_serial.casefold()
+        ):
+            verified_row_serial = row["serial"]
         return _has_foreign_slot_claim(
             slot_idx,
             exclude_device_node=exp_node,
@@ -1525,6 +2189,8 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
             exclude_usb_serial=exp_usb_serial,
             exclude_state=excl_state_val,
             exclude_pid=os.getpid(),
+            verified_row_serial=verified_row_serial,
+            lock_dir=lock_dir,
         )
 
     all_row_serials_cf = {
@@ -1537,7 +2203,7 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
             for d in drives
             if d["has_media"]
             and _normalize_volume_label(d.get("volume")) == exp_vol
-            and not _slot_has_foreign_claim(d["index"])
+            and not _slot_has_foreign_claim(d["index"], row=d)
         ]
         if (drives and exp_vol)
         else []
@@ -1550,6 +2216,12 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
         return bool(row_vol) and row_vol != exp_vol
 
     def _contradicts_expected_node(row: dict) -> bool:
+        if (
+            exp_serial is not None
+            and row.get("serial")
+            and row["serial"].casefold() == exp_serial.casefold()
+        ):
+            return False
         return bool(exp_node is not None and row.get("device_node") and row["device_node"] != exp_node)
 
     def _is_usb_bridge_mismatch_benign(row: dict, candidate_serial: str | None) -> bool:
@@ -1578,7 +2250,7 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
         node_matches = [
             d
             for d in drives
-            if d["device_node"] == exp_node and not _slot_has_foreign_claim(d["index"])
+            if d["device_node"] == exp_node and not _slot_has_foreign_claim(d["index"], row=d)
         ]
         if node_matches:
             if exp_serial is not None:
@@ -1596,6 +2268,7 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
                         requested_device=device,
                     )
                     if resolved.verified:
+                        _remember_resolved_drive_identity(args, resolved)
                         _store_cached_resolved_device(
                             cache_key,
                             resolved,
@@ -1622,6 +2295,7 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
                     requested_device=device,
                 )
                 if resolved.verified:
+                    _remember_resolved_drive_identity(args, resolved)
                     _store_cached_resolved_device(
                         cache_key,
                         resolved,
@@ -1644,7 +2318,7 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
             for d in drives
             if d["serial"]
             and d["serial"].casefold() == exp_serial.casefold()
-            and not _slot_has_foreign_claim(d["index"])
+            and not _slot_has_foreign_claim(d["index"], row=d)
             and not _contradicts_expected_volume(d)
         ]
         loaded_serial_matches = [d for d in serial_matches if d["has_media"]]
@@ -1654,6 +2328,7 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
                 verified=True,
                 requested_device=device,
             )
+            _remember_resolved_drive_identity(args, resolved)
             _store_cached_resolved_device(
                 cache_key,
                 resolved,
@@ -1664,11 +2339,13 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
             )
             return resolved
         if used_noscan_fallback and len(serial_matches) == 1:
-            return _resolved_device_from_row(
+            resolved = _resolved_device_from_row(
                 serial_matches[0],
                 verified=False,
                 requested_device=device,
             )
+            _remember_resolved_drive_identity(args, resolved)
+            return resolved
 
     if len(vol_matches) == 1:
         chosen_vol = vol_matches[0]
@@ -1677,6 +2354,7 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
             verified=True,
             requested_device=device,
         )
+        _remember_resolved_drive_identity(args, resolved)
         _store_cached_resolved_device(
             cache_key,
             resolved,
@@ -1686,6 +2364,61 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
             lock_dir=lock_dir,
         )
         return resolved
+
+    # Fallback enrichment via macOS IORegistry (pure kernel read, zero optical I/O):
+    # if we still lack an optical mechanism serial (e.g. first run before identity map
+    # is populated and `--noscan info list` returned empty device_node/volume), resolve
+    # usb_serial / device_node -> optical_serial from IORegistry and retry serial match.
+    if (
+        drives
+        and (exp_serial is None or _looks_like_usb_bridge_serial(exp_serial))
+        and (exp_usb_serial is not None or exp_node is not None)
+    ):
+        ioreg_opt: str | None = None
+        for irow in _ioreg_optical_drives():
+            i_opt = _normalize_drive_serial(irow.get("optical_serial"))
+            if not i_opt:
+                continue
+            i_usb = _normalize_drive_serial(irow.get("usb_serial"))
+            i_node = _normalize_device_node(irow.get("device_node"))
+            if exp_usb_serial and i_usb and i_usb == exp_usb_serial:
+                ioreg_opt = i_opt
+                break
+            if exp_node and i_node and i_node == exp_node and ioreg_opt is None:
+                ioreg_opt = i_opt
+        if ioreg_opt:
+            exp_serial = ioreg_opt
+            ioreg_serial_matches = [
+                d
+                for d in drives
+                if d["serial"]
+                and d["serial"].casefold() == exp_serial.casefold()
+                and not _slot_has_foreign_claim(d["index"], row=d)
+                and not _contradicts_expected_volume(d)
+            ]
+            loaded_ioreg = [d for d in ioreg_serial_matches if d["has_media"]]
+            if loaded_ioreg:
+                resolved = _resolved_device_from_row(
+                    loaded_ioreg[0],
+                    verified=True,
+                    requested_device=device,
+                )
+                _remember_resolved_drive_identity(args, resolved)
+                _store_cached_resolved_device(
+                    cache_key,
+                    resolved,
+                    requested_device=device,
+                    exp_node=exp_node,
+                    exp_serial=raw_exp_serial,
+                    lock_dir=lock_dir,
+                )
+                return resolved
+            if used_noscan_fallback and len(ioreg_serial_matches) == 1:
+                return _resolved_device_from_row(
+                    ioreg_serial_matches[0],
+                    verified=False,
+                    requested_device=device,
+                )
 
     # Fallback safety: NEVER cache unverified/fallback resolutions.
     invalidate_resolved_device_cache(
@@ -1712,9 +2445,47 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
                 and d["serial"]
                 and not _is_usb_bridge_mismatch_benign(d, exp_serial)
             )
-            and not _slot_has_foreign_claim(d["index"])
+            and not _slot_has_foreign_claim(d["index"], row=d)
         ]
         if not non_contradicting:
+            if exp_vol:
+                raw_exp_vol = (
+                    getattr(args, "expected_volume", None)
+                    if not isinstance(args, str)
+                    else None
+                ) or exp_vol
+                vol_mismatched_own = [
+                    d
+                    for d in present_drives
+                    if _contradicts_expected_volume(d)
+                    and not _slot_has_foreign_claim(d["index"], row=d)
+                    and (
+                        (
+                            exp_serial is not None
+                            and d["serial"]
+                            and d["serial"].casefold() == exp_serial.casefold()
+                        )
+                        or (
+                            exp_node is not None
+                            and d["device_node"] == exp_node
+                            and (
+                                exp_serial is None
+                                or not d["serial"]
+                                or _is_usb_bridge_mismatch_benign(d, exp_serial)
+                            )
+                        )
+                    )
+                ]
+                if vol_mismatched_own:
+                    bad = vol_mismatched_own[0]
+                    bad_slot = f"disc:{bad['index']}"
+                    bad_node = bad.get("device_node") or exp_node or bad_slot
+                    bad_vol = bad.get("volume") or "(unknown)"
+                    raise DiscVolumeMismatchError(
+                        f"probed disc volume {bad_vol!r} on {bad_node} ({bad_slot}) "
+                        f"does not match expected volume {raw_exp_vol!r} "
+                        f"(disc changed or misrouted)"
+                    )
             target_desc = exp_node or exp_serial or exp_vol or "pinned drive"
             raise DriveSlotConflictError(
                 f"refusing to assign contradicting/foreign MakeMKV slot {device} to {target_desc}"
@@ -1746,9 +2517,9 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
         )
         if matching_orig is not None:
             if not _contradicts_expected_volume(matching_orig) and not _contradicts_expected_node(matching_orig):
-                return _resolved_device_from_row(matching_orig, verified=False)
+                return _resolved_device_from_row(matching_orig, verified=False, requested_device=device)
         else:
-            return device
+            return ResolvedMakemkvDevice(device, verified=False, requested_device=device)
 
     if present_drives:
         candidates = [
@@ -1772,7 +2543,9 @@ def resolve_makemkv_device(args, *, force_refresh: bool = False) -> str:
         if total_slots >= 2:
             free_slots = [k for k in range(total_slots) if k not in foreign_indices]
             if len(free_slots) == 1:
-                return f"disc:{free_slots[0]}"
+                return ResolvedMakemkvDevice(
+                    f"disc:{free_slots[0]}", verified=False, requested_device=device
+                )
 
     holder = busy.get(orig_idx, {})
     holder_desc = (
@@ -1886,53 +2659,532 @@ def _resolve_disc_selector_from_drutil(
     return None, None, None
 
 
+_OPTICAL_MEDIA_CLASSES = frozenset({"IOBDMedia", "IODVDMedia", "IOCDMedia"})
+
+
+def _ioreg_optical_drives() -> list[dict[str, str]]:
+    """Query macOS IORegistry for live optical media BSD nodes + USB/optical serials.
+
+    Pure kernel registry read (~50ms, zero optical I/O) so it remains accurate and
+    non-blocking during concurrent multi-drive rips and across BSD re-enumeration.
+    """
+    try:
+        r = subprocess.run(
+            ["ioreg", "-r", "-c", "IOUSBHostDevice", "-l", "-a"],
+            capture_output=True,
+            timeout=5,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+    if r.returncode != 0 or not r.stdout:
+        return []
+    raw = r.stdout.encode("utf-8") if isinstance(r.stdout, str) else r.stdout
+    try:
+        root = plistlib.loads(raw)
+    except Exception:
+        return []
+
+    found: list[dict[str, str]] = []
+    seen_nodes: set[str] = set()
+
+    def _walk(
+        node,
+        usb_ser: str | None,
+        opt_ser: str | None,
+        loc_id: str | None,
+        is_optical: bool,
+    ) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _walk(item, usb_ser, opt_ser, loc_id, is_optical)
+            return
+        if not isinstance(node, dict):
+            return
+        cur_usb = usb_ser
+        for key in ("USB Serial Number", "kUSBSerialNumberString"):
+            val = node.get(key)
+            if isinstance(val, str) and val.strip():
+                cur_usb = _normalize_drive_serial(val)
+                break
+        cur_opt = opt_ser
+        dc = node.get("Device Characteristics")
+        if isinstance(dc, dict):
+            dc_ser = dc.get("Serial Number")
+            if isinstance(dc_ser, str) and dc_ser.strip():
+                cur_opt = _normalize_drive_serial(dc_ser)
+        cur_loc = loc_id
+        if node.get("locationID") is not None:
+            try:
+                cur_loc = hex(int(node["locationID"]))
+            except (TypeError, ValueError):
+                pass
+        cls = str(node.get("IOObjectClass") or "")
+        cur_opt_flag = (
+            is_optical
+            or cls in _OPTICAL_MEDIA_CLASSES
+            or "Optical" in cls
+            or any(
+                tok in cls
+                for tok in ("IOCDBlockStorage", "IODVDBlockStorage", "IOBDBlockStorage")
+            )
+        )
+        raw_bsd = node.get("BSD Name")
+        if isinstance(raw_bsd, str) and (cls in _OPTICAL_MEDIA_CLASSES or cur_opt_flag):
+            norm_node = _normalize_device_node(raw_bsd)
+            if norm_node and norm_node not in seen_nodes and (cur_usb or cur_opt):
+                seen_nodes.add(norm_node)
+                found.append(
+                    {
+                        "device_node": norm_node,
+                        "bsd_name": norm_node.removeprefix("/dev/"),
+                        "usb_serial": cur_usb or "",
+                        "optical_serial": cur_opt or "",
+                        "location_id": cur_loc or "",
+                    }
+                )
+        children = node.get("IORegistryEntryChildren")
+        if children:
+            _walk(children, cur_usb, cur_opt, cur_loc, cur_opt_flag)
+
+    _walk(root, None, None, None, False)
+    return found
+
+
+def _expected_physical_serials(
+    target=None,
+    *,
+    drive_serial: str | None = None,
+    usb_serial: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Return normalized `(optical_serial, usb_serial)` pinned to `target`, if any."""
+    resolved_ser = (
+        _normalize_drive_serial(getattr(target, "_resolved_drive_serial", None))
+        if target is not None and not isinstance(target, str)
+        else None
+    )
+    raw_ser = _normalize_drive_serial(
+        _explicit_drive_serial(target, drive_serial=drive_serial)
+    )
+    exp_usb = _normalize_drive_serial(
+        _explicit_usb_serial(target, usb_serial=usb_serial)
+    )
+
+    exp_opt: str | None = resolved_ser
+    if raw_ser:
+        mapped_opt = _lookup_optical_serial_from_identity_map(usb_serial=raw_ser)
+        if mapped_opt:
+            if exp_usb is None:
+                exp_usb = raw_ser
+            if exp_opt is None:
+                exp_opt = mapped_opt
+        elif _looks_like_usb_bridge_serial(raw_ser):
+            if exp_usb is None:
+                exp_usb = raw_ser
+        else:
+            if exp_opt is None:
+                exp_opt = raw_ser
+
+    if exp_usb and exp_opt is None:
+        exp_opt = _lookup_optical_serial_from_identity_map(usb_serial=exp_usb)
+    if exp_opt and exp_usb is None:
+        exp_usb = _lookup_usb_serial_from_identity_map(optical_serial=exp_opt)
+    return exp_opt, exp_usb
+
+
+def _makemkv_live_drives_for_eject(target=None) -> list[dict]:
+    """Query `makemkvcon -r info list` (short timeout) to map optical serial -> BSD node."""
+    makemkvcon = (
+        getattr(target, "makemkvcon", None)
+        if target is not None and not isinstance(target, str)
+        else None
+    ) or DEFAULT_MAKEMKVCON
+    try:
+        r = subprocess.run(
+            [makemkvcon, "-r", "info", "list"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if r.returncode == 0 or (r.stdout or "").strip():
+            return parse_makemkv_drives(r.stdout or "")
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    return []
+
+
+def _is_node_claimed_by_foreign_rip(
+    device_node: str | None,
+    target=None,
+    *,
+    exp_opt: str | None = None,
+    exp_usb: str | None = None,
+) -> bool:
+    """Return True if another active rip explicitly claims `device_node`."""
+    norm_node = _normalize_device_node(device_node)
+    if not norm_node:
+        return False
+    excl_state = (
+        getattr(target, "state", None)
+        if target is not None and not isinstance(target, str)
+        else None
+    )
+    busy = active_busy_disc_claims(
+        exclude_device_node=None,
+        exclude_serial=exp_opt,
+        exclude_usb_serial=exp_usb,
+        exclude_state=excl_state,
+        exclude_pid=os.getpid(),
+    )
+    for meta in busy.values():
+        c_dev = _normalize_device_node(meta.get("dev"))
+        if c_dev and c_dev == norm_node:
+            return True
+    return False
+
+
+def _node_contradicts_expected_serial(
+    device_node: str | None,
+    *,
+    exp_opt: str | None,
+    exp_usb: str | None,
+    ioreg_rows: list[dict[str, str]],
+    makemkv_rows: list[dict],
+) -> bool:
+    """Return True if live hardware inspection shows a DIFFERENT physical serial at `device_node`."""
+    norm_node = _normalize_device_node(device_node)
+    if not norm_node or (exp_opt is None and exp_usb is None):
+        return False
+
+    for row in ioreg_rows:
+        if row.get("device_node") != norm_node:
+            continue
+        row_usb = _normalize_drive_serial(row.get("usb_serial"))
+        row_opt = _normalize_drive_serial(row.get("optical_serial"))
+        if exp_usb and row_usb and row_usb != exp_usb:
+            return True
+        if exp_opt and row_opt and row_opt != exp_opt:
+            return True
+        if exp_opt and row_usb and not row_opt:
+            mapped_opt = _lookup_optical_serial_from_identity_map(usb_serial=row_usb)
+            if mapped_opt and mapped_opt != exp_opt:
+                return True
+
+    for row in makemkv_rows:
+        if row.get("device_node") != norm_node:
+            continue
+        row_opt = _normalize_drive_serial(row.get("serial"))
+        if exp_opt and row_opt and row_opt != exp_opt:
+            return True
+        if exp_usb and row_opt and not exp_opt:
+            mapped_usb = _lookup_usb_serial_from_identity_map(optical_serial=row_opt)
+            if mapped_usb and mapped_usb != exp_usb:
+                return True
+
+    return False
+
+
+def _resolve_live_device_node_by_serial(
+    target=None,
+    *,
+    exp_opt: str | None,
+    exp_usb: str | None,
+    ioreg_rows: list[dict[str, str]] | None = None,
+    makemkv_rows: list[dict] | None = None,
+) -> tuple[str | None, list[dict[str, str]], list[dict]]:
+    """Resolve the current live `/dev/diskN` for immutable `(exp_opt, exp_usb)` serials."""
+    live_ioreg = list(ioreg_rows) if ioreg_rows is not None else _ioreg_optical_drives()
+    live_mkv = list(makemkv_rows) if makemkv_rows is not None else []
+    exp_vol = (
+        _normalize_volume_label(getattr(target, "expected_volume", None))
+        if target is not None and not isinstance(target, str)
+        else ""
+    )
+
+    if exp_opt is None and exp_usb is None:
+        return None, live_ioreg, live_mkv
+
+    # 1. Live macOS IORegistry (fast, zero optical I/O, immune to BSD re-enumeration)
+    for row in live_ioreg:
+        row_usb = _normalize_drive_serial(row.get("usb_serial"))
+        row_opt = _normalize_drive_serial(row.get("optical_serial"))
+        matched = False
+        if exp_usb and row_usb and row_usb == exp_usb:
+            matched = True
+        elif exp_opt and row_opt and row_opt == exp_opt:
+            matched = True
+        if matched:
+            node = _normalize_device_node(row.get("device_node"))
+            if node and not _is_node_claimed_by_foreign_rip(
+                node, target, exp_opt=exp_opt, exp_usb=exp_usb
+            ):
+                update_drive_identity_map(
+                    [
+                        {
+                            "optical_serial": row_opt or exp_opt,
+                            "usb_serial": row_usb or exp_usb,
+                            "device_node": node,
+                        }
+                    ]
+                )
+                return node, live_ioreg, live_mkv
+
+    # 2. Live MakeMKV DRV: rows (handles optical-serial-only or non-USB drives)
+    if exp_opt and not live_mkv:
+        live_mkv = _makemkv_live_drives_for_eject(target)
+    if exp_opt and live_mkv:
+        for row in live_mkv:
+            row_opt = _normalize_drive_serial(row.get("serial"))
+            if not row_opt or row_opt != exp_opt:
+                continue
+            row_vol = _normalize_volume_label(row.get("volume"))
+            if exp_vol and row_vol and row_vol != exp_vol:
+                continue
+            node = _normalize_device_node(row.get("device_node"))
+            if (
+                node
+                and not _node_contradicts_expected_serial(
+                    node,
+                    exp_opt=exp_opt,
+                    exp_usb=exp_usb,
+                    ioreg_rows=live_ioreg,
+                    makemkv_rows=live_mkv,
+                )
+                and not _is_node_claimed_by_foreign_rip(
+                    node, target, exp_opt=exp_opt, exp_usb=exp_usb
+                )
+            ):
+                update_drive_identity_map(
+                    [
+                        {
+                            "optical_serial": row_opt,
+                            "usb_serial": exp_usb,
+                            "device_node": node,
+                            "makemkv_slot": f"disc:{row['index']}",
+                            "volume": row.get("volume") or None,
+                        }
+                    ]
+                )
+                return node, live_ioreg, live_mkv
+
+    # 3. Last-verified node from this session or drive-identity-map.json (only if uncontradicted)
+    candidates: list[str] = []
+    if target is not None and not isinstance(target, str):
+        res_node = _normalize_device_node(getattr(target, "_resolved_device_node", None))
+        res_ser = _normalize_drive_serial(getattr(target, "_resolved_drive_serial", None))
+        if res_node and (not exp_opt or not res_ser or res_ser == exp_opt):
+            candidates.append(res_node)
+    mapped_node = _lookup_device_node_from_identity_map(
+        optical_serial=exp_opt, usb_serial=exp_usb
+    )
+    if mapped_node and mapped_node not in candidates:
+        candidates.append(mapped_node)
+
+    for cand in candidates:
+        if _node_contradicts_expected_serial(
+            cand,
+            exp_opt=exp_opt,
+            exp_usb=exp_usb,
+            ioreg_rows=live_ioreg,
+            makemkv_rows=live_mkv,
+        ):
+            continue
+        if _is_node_claimed_by_foreign_rip(
+            cand, target, exp_opt=exp_opt, exp_usb=exp_usb
+        ):
+            continue
+        return cand, live_ioreg, live_mkv
+
+    return None, live_ioreg, live_mkv
+
+
 def _resolve_drive_target(
     target=None,
     *,
     drutil_drive: int | None = None,
     device_node: str | None = None,
+    drive_serial: str | None = None,
+    usb_serial: str | None = None,
     probe: bool = True,
 ) -> tuple[int | None, str | None, str | None]:
     """Resolve `(1-based drutil drive, /dev/diskN, cached drutil status output)`.
 
     Resolution order:
       1. Explicit verified `drutil_drive` (kwarg, args attr, or `BURNDVD_DRUTIL_DRIVE`),
-         cross-checked against `device_node` / `BURNDVD_DRIVE_DEVICE` when both are set.
-      2. Explicit `device_node` / `BURNDVD_DRIVE_DEVICE` matched via `drutil list/status`.
-      3. For `disc:N`, probe `drutil list/status` to map the Nth inserted disc to its
-         actual physical drive index, falling back to `N + 1` when `drutil list` yields
-         no drives (e.g., mocked or unavailable enumeration).
+         cross-checked against `device_node` / `BURNDVD_DRIVE_DEVICE` and immutable
+         physical serial (`BURNDVD_DRIVE_SERIAL` / `BURNDVD_USB_SERIAL` /
+         `_resolved_drive_serial`) when set.
+      2. If BSD device nodes re-enumerated (e.g. `/dev/disk6` -> `/dev/disk7`) or
+         MakeMKV slots shifted while immutable physical serial is known, resolve the
+         live `/dev/diskN` directly from physical serial (IORegistry -> MakeMKV `DRV:`
+         -> identity map) and locate its current `drutil` drive index.
+      3. Fail closed if a candidate drive carries a foreign physical serial.
+      4. For `disc:N` with no explicit pin, probe `drutil list/status` to map the Nth
+         inserted disc to its actual physical drive index, falling back to `N + 1`.
     """
     device_spec = _extract_device_spec(target)
     disc_idx = _disc_selector_index(device_spec)
     exp_drive, exp_node = _explicit_drive_target(
         target, drutil_drive=drutil_drive, device_node=device_node
     )
+    exp_opt, exp_usb = _expected_physical_serials(
+        target, drive_serial=drive_serial, usb_serial=usb_serial
+    )
+    has_serial_pin = bool(exp_opt or exp_usb)
 
-    if device_spec and disc_idx is None and exp_drive is None and exp_node is None:
+    if (
+        device_spec
+        and disc_idx is None
+        and exp_drive is None
+        and exp_node is None
+        and not has_serial_pin
+    ):
+        return None, None, None
+
+    ioreg_cache: list[dict[str, str]] | None = None
+    mkv_cache: list[dict] | None = None
+
+    def _verify_node_serial_ok(node: str | None) -> bool:
+        nonlocal ioreg_cache, mkv_cache
+        if not has_serial_pin or not node:
+            return True
+        if ioreg_cache is None:
+            ioreg_cache = _ioreg_optical_drives()
+        if _node_contradicts_expected_serial(
+            node,
+            exp_opt=exp_opt,
+            exp_usb=exp_usb,
+            ioreg_rows=ioreg_cache,
+            makemkv_rows=mkv_cache or [],
+        ):
+            return False
+        if exp_opt and not any(r.get("device_node") == node for r in ioreg_cache):
+            if mkv_cache is None:
+                mkv_cache = _makemkv_live_drives_for_eject(target)
+            if _node_contradicts_expected_serial(
+                node,
+                exp_opt=exp_opt,
+                exp_usb=exp_usb,
+                ioreg_rows=ioreg_cache,
+                makemkv_rows=mkv_cache,
+            ):
+                return False
+        if _is_node_claimed_by_foreign_rip(
+            node, target, exp_opt=exp_opt, exp_usb=exp_usb
+        ):
+            return False
+        return True
+
+    def _resolve_via_serial(
+        hint_drive: int | None = None,
+        hint_node: str | None = None,
+        hint_status: str | None = None,
+    ) -> tuple[int | None, str | None, str | None]:
+        nonlocal ioreg_cache, mkv_cache
+        if not has_serial_pin:
+            return None, None, None
+        drutil_drives = _drutil_list_drives()
+        if hint_drive is None and not drutil_drives:
+            return None, None, None
+        live_node, ioreg_cache, mkv_cache = _resolve_live_device_node_by_serial(
+            target,
+            exp_opt=exp_opt,
+            exp_usb=exp_usb,
+            ioreg_rows=ioreg_cache,
+            makemkv_rows=mkv_cache,
+        )
+        if not live_node:
+            return None, None, None
+        if hint_drive is not None and hint_node == live_node:
+            return hint_drive, live_node, hint_status
+        found = _find_drive_by_device_node(live_node)
+        if found[0] is not None:
+            return found
+        # Auto-unmounted optical discs can omit `Name: /dev/diskN` from `drutil status`
+        # while macOS IORegistry still binds the drive physical serial to `live_node`.
+        # When `exp_drive` did not report a contradicting node and `live_node` matches
+        # `exp_node` (or no explicit node was pinned), honor the serial-verified target.
+        if (
+            hint_drive is not None
+            and hint_node is None
+            and (exp_node is None or live_node == exp_node)
+            and (not drutil_drives or hint_drive in drutil_drives)
+            and (not hint_status or "no media" not in hint_status.lower())
+        ):
+            return hint_drive, live_node, hint_status
         return None, None, None
 
     if exp_drive is not None:
-        if exp_node is None or not probe:
+        if exp_node is None and not has_serial_pin:
+            return exp_drive, exp_node, None
+        if not probe:
             return exp_drive, exp_node, None
         status_out = _drutil_status_output(exp_drive)
         actual_node = _parse_disk_node_from_status(status_out)
-        if actual_node == exp_node:
-            return exp_drive, actual_node, status_out
-        if actual_node is not None and actual_node != exp_node:
-            # Explicit drive holds a different disk node than verified; search for exp_node.
+
+        if exp_node is not None and actual_node == exp_node:
+            if _verify_node_serial_ok(actual_node):
+                return exp_drive, actual_node, status_out
+            # Candidate node belongs to a foreign serial; re-resolve by our serial or fail closed.
+            return _resolve_via_serial()
+
+        if exp_node is None and actual_node is not None:
+            if _verify_node_serial_ok(actual_node):
+                return exp_drive, actual_node, status_out
+            return _resolve_via_serial()
+
+        if actual_node is not None and exp_node is not None and actual_node != exp_node:
+            # Explicit drive holds a different BSD node than launch time.
+            # If pinned by physical serial, check if the drive simply re-enumerated (e.g. disk6 -> disk7).
+            if has_serial_pin:
+                by_serial = _resolve_via_serial(
+                    hint_drive=exp_drive,
+                    hint_node=actual_node,
+                    hint_status=status_out,
+                )
+                if by_serial[0] is not None:
+                    return by_serial
+                return None, None, None
             return _find_drive_by_device_node(exp_node)
+
         if status_out and "no media" in status_out.lower():
-            matched = _find_drive_by_device_node(exp_node)
-            if matched[0] is not None:
-                return matched
+            if has_serial_pin:
+                by_serial = _resolve_via_serial()
+                if by_serial[0] is not None:
+                    return by_serial
+                return exp_drive, None, status_out
+            if exp_node is not None:
+                matched = _find_drive_by_device_node(exp_node)
+                if matched[0] is not None:
+                    return matched
             return exp_drive, None, status_out
+
+        if has_serial_pin:
+            by_serial = _resolve_via_serial(
+                hint_drive=exp_drive,
+                hint_node=actual_node,
+                hint_status=status_out,
+            )
+            if by_serial[0] is not None:
+                return by_serial
+            return None, None, None
         return exp_drive, exp_node, status_out
 
     if exp_node is not None:
+        if not probe:
+            return None, exp_node, None
+        matched = _find_drive_by_device_node(exp_node)
+        if matched[0] is not None:
+            if _verify_node_serial_ok(matched[1] or exp_node):
+                return matched
+            return _resolve_via_serial()
+        if has_serial_pin:
+            return _resolve_via_serial()
+        return None, None, None
+
+    if has_serial_pin:
         if probe:
-            return _find_drive_by_device_node(exp_node)
-        return None, exp_node, None
+            return _resolve_via_serial()
+        return None, None, None
 
     if disc_idx is not None:
         if probe:
@@ -1949,11 +3201,22 @@ def drutil_drive_index(
     *,
     drutil_drive: int | None = None,
     device_node: str | None = None,
+    drive_serial: str | None = None,
+    usb_serial: str | None = None,
     probe: bool = True,
 ) -> int | None:
     """Resolve the 1-based `drutil -drive N` index for a device or args namespace."""
+    extra = {}
+    if drive_serial is not None:
+        extra["drive_serial"] = drive_serial
+    if usb_serial is not None:
+        extra["usb_serial"] = usb_serial
     resolved, _, _ = _resolve_drive_target(
-        device, drutil_drive=drutil_drive, device_node=device_node, probe=probe
+        device,
+        drutil_drive=drutil_drive,
+        device_node=device_node,
+        probe=probe,
+        **extra,
     )
     return resolved
 
@@ -2101,11 +3364,11 @@ def unmount_blocking_volume(
         candidates.append(norm_node)
 
     resolved_drive = _parse_positive_int(drutil_drive)
-    if resolved_drive is not None:
+    if not candidates and resolved_drive is not None:
         drutil_node = _drutil_disk_node(drutil_drive=resolved_drive)
         if drutil_node and drutil_node not in candidates:
             candidates.append(drutil_node)
-    elif drive_idx is not None:
+    elif not candidates and drive_idx is not None:
         drutil_node = _drutil_disk_node(drive_idx)
         if drutil_node and drutil_node not in candidates:
             candidates.append(drutil_node)
@@ -2153,12 +3416,80 @@ def unmount_blocking_volume(
                 print(
                     f"  {C.D}auto-unmounted {disk} so makemkvcon can open the disc{C.R}"
                 )
+                _record_auto_unmounted_node(disk)
                 unmounted = True
                 break
             last_err = r.stderr.strip() or r.stdout.strip() or f"exit {r.returncode}"
         else:
             print(f"  {C.YLW}diskutil unmount {disk} failed: {last_err}{C.R}")
     return unmounted
+
+
+def remount_optical_volume(
+    args=None,
+    *,
+    device_node: str | None = None,
+    timeout: float = 10.0,
+    only_if_unmounted_by_us: bool = True,
+) -> bool:
+    """Best-effort remount `/dev/diskN` after an early abort without ejecting.
+
+    When `burndvd` auto-unmounts an optical volume before probing and then aborts
+    (e.g. disc volume mismatch after a swap), leaving `/dev/diskN` unmounted hides
+    the disc from `auto_ripper`. This helper remounts via `diskutil mount <dev_node>`
+    with a short timeout, ignoring errors and never touching drives claimed by
+    another active rip.
+    """
+    norm_explicit = _normalize_device_node(device_node)
+    candidates: list[str] = []
+    if only_if_unmounted_by_us:
+        tracked = _get_auto_unmounted_nodes()
+        if norm_explicit:
+            if norm_explicit in tracked:
+                candidates.append(norm_explicit)
+        else:
+            candidates.extend(tracked)
+    else:
+        if norm_explicit:
+            candidates.append(norm_explicit)
+        else:
+            res_node = (
+                _normalize_device_node(getattr(args, "_resolved_device_node", None))
+                if args is not None and not isinstance(args, str)
+                else None
+            )
+            _, exp_node = _explicit_drive_target(args)
+            for node in (res_node, exp_node):
+                if node and node not in candidates:
+                    candidates.append(node)
+
+    if not candidates:
+        return False
+
+    exp_opt, exp_usb = _expected_physical_serials(args)
+    remounted = False
+    for disk in candidates:
+        _clear_auto_unmounted_node(disk)
+        if _is_node_claimed_by_foreign_rip(disk, args, exp_opt=exp_opt, exp_usb=exp_usb):
+            continue
+        if optical_mount_point(disk) is not None:
+            remounted = True
+            continue
+        try:
+            r = subprocess.run(
+                [DISKUTIL_BIN, "mount", disk],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+        if r.returncode == 0:
+            print(
+                f"  {C.D}remounted {disk} after abort so auto-ripper can detect the disc{C.R}"
+            )
+            remounted = True
+    return remounted
 
 
 def drive_status(
@@ -2320,7 +3651,7 @@ def check_key_expiry(args) -> int | None:
     without touching or resetting any live optical drive."""
     try:
         proc = subprocess.Popen(
-            [args.makemkvcon, "-r", "--cache=128", "info", "disc:9999"],
+            [args.makemkvcon, "-r", "--noscan", "--cache=128", "info", "disc:9999"],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -2465,6 +3796,8 @@ def eject_disc(
     device: str | None = None,
     drutil_drive: int | None = None,
     device_node: str | None = None,
+    drive_serial: str | None = None,
+    usb_serial: str | None = None,
 ) -> bool:
     """Eject and physically open the verified target drive tray, confirming media is gone."""
     if args is not None and getattr(args, "no_eject", False):
@@ -2475,11 +3808,29 @@ def eject_disc(
     exp_drive, exp_node = _explicit_drive_target(
         target, drutil_drive=drutil_drive, device_node=device_node
     )
+    exp_opt, exp_usb = _expected_physical_serials(
+        target, drive_serial=drive_serial, usb_serial=usb_serial
+    )
+    resolve_kwargs: dict[str, object] = {
+        "drutil_drive": drutil_drive,
+        "device_node": device_node,
+        "probe": True,
+    }
+    if drive_serial is not None:
+        resolve_kwargs["drive_serial"] = drive_serial
+    if usb_serial is not None:
+        resolve_kwargs["usb_serial"] = usb_serial
     resolved_drive, resolved_node, cached_out = _resolve_drive_target(
-        target, drutil_drive=drutil_drive, device_node=device_node, probe=True
+        target,
+        **resolve_kwargs,
     )
 
-    if resolved_drive is None and (exp_drive is not None or exp_node is not None):
+    if resolved_drive is None and (
+        exp_drive is not None
+        or exp_node is not None
+        or exp_opt is not None
+        or exp_usb is not None
+    ):
         print(
             f"{C.YLW}Refusing eject: verified drive target did not match an active drive.{C.R}"
         )
@@ -2493,42 +3844,86 @@ def eject_disc(
     if disk_node is None and cached_out is None:
         disk_node = _drutil_disk_node(drutil_drive=resolved_drive)
 
-    candidates: list[tuple[list[str], list[str] | None]] = []
-    if resolved_drive is not None:
-        candidates.append(([DRUTIL_BIN, "-drive", str(resolved_drive), "eject"], None))
-        candidates.append(([DRUTIL_BIN, "-drive", str(resolved_drive), "tray", "open"], None))
-        candidates.append(([DRUTIL_BIN, "-drive", str(resolved_drive), "tray", "eject"], None))
-    else:
-        candidates.append(([DRUTIL_BIN, "eject", "external"], None))
-        candidates.append(([DRUTIL_BIN, "tray", "open"], None))
-        candidates.append(([DRUTIL_BIN, "tray", "eject"], None))
-    if disk_node:
-        tray_open_cmd = (
-            [DRUTIL_BIN, "-drive", str(resolved_drive), "tray", "open"]
-            if resolved_drive is not None
-            else [DRUTIL_BIN, "tray", "open"]
-        )
-        candidates.append(([DISKUTIL_BIN, "eject", "force", disk_node], tray_open_cmd))
+    def _emit_ejected() -> bool:
+        _clear_auto_unmounted_node(disk_node)
+        print(DISC_EJECTED_MARKER, flush=True)
+        sys.stdout.flush()
+        append_log(args, f"OK    {DISC_EJECTED_MARKER}")
+        _trigger_post_eject_notifications()
+        return True
 
-    for cmd, followup_cmd in candidates:
+    def _try_eject_cmd(
+        cmd: list[str], followup_cmd: list[str] | None = None
+    ) -> bool:
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
         except (subprocess.TimeoutExpired, OSError):
-            continue
+            return False
         if r.returncode != 0:
-            continue
+            return False
         if followup_cmd is not None:
             try:
                 subprocess.run(followup_cmd, capture_output=True, text=True, timeout=15)
             except (subprocess.TimeoutExpired, OSError):
                 pass
         verified_empty = _verify_drive_empty(resolved_drive)
-        if verified_empty is True or (verified_empty is None and resolved_drive is None):
-            print(DISC_EJECTED_MARKER, flush=True)
-            sys.stdout.flush()
-            append_log(args, f"OK    {DISC_EJECTED_MARKER}")
-            _trigger_post_eject_notifications()
-            return True
+        return bool(
+            verified_empty is True
+            or (verified_empty is None and resolved_drive is None)
+        )
+
+    primary_cmd = (
+        [DRUTIL_BIN, "-drive", str(resolved_drive), "eject"]
+        if resolved_drive is not None
+        else [DRUTIL_BIN, "eject", "external"]
+    )
+    if _try_eject_cmd(primary_cmd):
+        return _emit_ejected()
+
+    # Recovery path: break busy mounts (Spotlight/Finder/DiskArbitration) with
+    # `diskutil unmountDisk force` + bounded retry loop across `drutil` and `diskutil eject`.
+    tray_open_cmd = (
+        [DRUTIL_BIN, "-drive", str(resolved_drive), "tray", "open"]
+        if resolved_drive is not None
+        else [DRUTIL_BIN, "tray", "open"]
+    )
+    tray_eject_cmd = (
+        [DRUTIL_BIN, "-drive", str(resolved_drive), "tray", "eject"]
+        if resolved_drive is not None
+        else [DRUTIL_BIN, "tray", "eject"]
+    )
+
+    max_rounds = 3
+    for round_idx in range(max_rounds):
+        if round_idx > 0:
+            time.sleep(0.5 * round_idx)
+            if _verify_drive_empty(resolved_drive, attempts=1, settle_s=0) is True:
+                return _emit_ejected()
+
+        if disk_node:
+            try:
+                subprocess.run(
+                    [DISKUTIL_BIN, "unmountDisk", "force", disk_node],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+
+        round_candidates: list[tuple[list[str], list[str] | None]] = [
+            (tray_open_cmd, None),
+            (tray_eject_cmd, None),
+        ]
+        if disk_node:
+            round_candidates.append(
+                ([DISKUTIL_BIN, "eject", "force", disk_node], tray_open_cmd)
+            )
+        round_candidates.append((primary_cmd, None))
+
+        for cmd, followup_cmd in round_candidates:
+            if _try_eject_cmd(cmd, followup_cmd):
+                return _emit_ejected()
 
     print(f"{C.YLW}{DISC_EJECT_FAILED_MARKER}{C.R}", flush=True)
     sys.stdout.flush()
@@ -2542,9 +3937,23 @@ def eject(
     *,
     drutil_drive: int | None = None,
     device_node: str | None = None,
+    drive_serial: str | None = None,
+    usb_serial: str | None = None,
 ) -> bool:
     """Eject the disc in the targeted drive and return True only when confirmed."""
-    return bool(eject_disc(args, drutil_drive=drutil_drive, device_node=device_node))
+    extra = {}
+    if drive_serial is not None:
+        extra["drive_serial"] = drive_serial
+    if usb_serial is not None:
+        extra["usb_serial"] = usb_serial
+    return bool(
+        eject_disc(
+            args,
+            drutil_drive=drutil_drive,
+            device_node=device_node,
+            **extra,
+        )
+    )
 
 
 def beep(args, ok: bool) -> None:

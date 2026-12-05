@@ -1,0 +1,445 @@
+"""Regression tests for adversarial ripper audit fixes (Bugs #1, #4, #7, #9, #10)."""
+
+from __future__ import annotations
+
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from burndvd import config, metadata, nas, receipts, ripper, selection
+from burndvd.cli import ripqueue
+from burndvd.models import QueueItem
+
+
+def _write_queue_csv(path: Path, row: str) -> None:
+    path.write_text(
+        "title,type,season,episode_start,expected_episodes,expected_disc_episodes,"
+        "expected_title_ids,expected_physical_disc,discs,target_root,format,notes,features\n"
+        + row
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+class Bug1EpisodeNumberingTests(unittest.TestCase):
+    def test_compute_next_tv_episode_finds_leading_gap_e01_e03(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            season_dir = root / "True Detective" / "Season 01"
+            season_dir.mkdir(parents=True)
+            for ep in (4, 5, 6):
+                (season_dir / f"True Detective - S01E{ep:02d}.mkv").write_bytes(b"mkv")
+            res = metadata.compute_next_tv_episode(
+                title="True Detective",
+                season=1,
+                target_root=str(root / "True Detective"),
+                season_dir=season_dir,
+                slots_dir=root / "slots",
+                active_processes=[],
+            )
+            self.assertEqual(res["next_episode"], 1)
+            self.assertTrue(res["gap_fill"])
+
+    def test_compute_next_tv_episode_preserves_mid_series_start(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            season_dir = root / "Dragon Ball Super" / "Season 01"
+            season_dir.mkdir(parents=True)
+            for ep in (90, 91):
+                (season_dir / f"Dragon Ball Super - S01E{ep:02d}.mkv").write_bytes(b"mkv")
+            res = metadata.compute_next_tv_episode(
+                title="Dragon Ball Super",
+                season=1,
+                target_root=str(root / "Dragon Ball Super"),
+                season_dir=season_dir,
+                slots_dir=root / "slots",
+                active_processes=[],
+            )
+            self.assertEqual(res["next_episode"], 92)
+            self.assertFalse(res["gap_fill"])
+
+    def test_resolve_tv_disc_episode_start_shrinks_overestimated_guesses(self) -> None:
+        # Andor D2: req=7, ep_cnt=4, existing=1..4 -> 5
+        self.assertEqual(
+            metadata.resolve_tv_disc_episode_start(
+                requested_start=7,
+                disc_n=2,
+                episode_count=4,
+                existing_episodes={1, 2, 3, 4},
+            ),
+            5,
+        )
+        # Andor D3: req=13, ep_cnt=4, existing=1..8 -> 9
+        self.assertEqual(
+            metadata.resolve_tv_disc_episode_start(
+                requested_start=13,
+                disc_n=3,
+                episode_count=4,
+                existing_episodes={1, 2, 3, 4, 5, 6, 7, 8},
+            ),
+            9,
+        )
+        # True Detective D2 on empty NAS: req=7, disc_n=2, ep_cnt=3 -> 4
+        self.assertEqual(
+            metadata.resolve_tv_disc_episode_start(
+                requested_start=7,
+                disc_n=2,
+                episode_count=3,
+                existing_episodes=(),
+            ),
+            4,
+        )
+        # Dual-drive Andor D1 reserved 1..4, D2 req=7, ep_cnt=4 -> 5
+        self.assertEqual(
+            metadata.resolve_tv_disc_episode_start(
+                requested_start=7,
+                disc_n=2,
+                episode_count=4,
+                reservations=[{"pid": 1234, "episode_start": 1, "episode_end": 4}],
+            ),
+            5,
+        )
+        # Explicit contract must NOT be shrunk
+        self.assertEqual(
+            metadata.resolve_tv_disc_episode_start(
+                requested_start=7,
+                disc_n=2,
+                episode_count=4,
+                existing_episodes={1, 2, 3, 4},
+                has_explicit_contract=True,
+            ),
+            7,
+        )
+        # Explicit mid-series jump on empty NAS must NOT be shrunk
+        self.assertEqual(
+            metadata.resolve_tv_disc_episode_start(
+                requested_start=99,
+                disc_n=2,
+                episode_count=4,
+                existing_episodes=(),
+            ),
+            99,
+        )
+        # Overlap still advances past existing episodes
+        self.assertEqual(
+            metadata.resolve_tv_disc_episode_start(
+                requested_start=7,
+                disc_n=2,
+                episode_count=4,
+                existing_episodes={1, 2, 3, 4, 5, 6, 7, 8},
+            ),
+            9,
+        )
+
+    def test_starting_ep_checks_full_proposed_range_against_occupied(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            season = Path(tmp) / "True Detective" / "Season 01"
+            season.mkdir(parents=True)
+            for ep in (4, 5, 6):
+                (season / f"True Detective - S01E{ep:02d}.mkv").write_bytes(b"mkv")
+            item = QueueItem(
+                title="True Detective",
+                type="tv-season",
+                season=1,
+                episode_start=1,
+                discs=1,
+                target_root=str(season.parent),
+                format="BD",
+            )
+            # 3-episode Disc 1 fits cleanly in E01-E03 gap
+            self.assertEqual(
+                nas.starting_ep(item, 1, {}, target_dir=season, episode_count=3),
+                1,
+            )
+            # 4-episode Disc 1 would collide with S01E04.mkv -> advances past occupied (E07)
+            self.assertEqual(
+                nas.starting_ep(item, 1, {}, target_dir=season, episode_count=4),
+                7,
+            )
+
+
+class Bug4MovieMultiEpisodeGuardTests(unittest.TestCase):
+    def test_rejects_tv_disc_with_three_plus_clustered_episodes(self) -> None:
+        info = {
+            "cinfo": {2: "ANDOR_S1", 32: "ANDOR_S1"},
+            "titles": {
+                0: {9: "0:42:10", 11: "8100000001"},
+                1: {9: "0:45:05", 11: "8200000002"},
+                2: {9: "0:43:30", 11: "8300000003"},
+                3: {9: "0:46:20", 11: "8400000004"},
+            },
+        }
+        err = selection.movie_multi_episode_guard_error(info)
+        self.assertIsNotNone(err)
+        self.assertIn("4 episode-length", err)
+
+    def test_rejects_tv_disc_with_playall_plus_episodes(self) -> None:
+        info = {
+            "cinfo": {2: "ANIME_VOL1", 32: "ANIME_VOL1"},
+            "titles": {
+                0: {9: "1:36:00", 11: "16000000000"},  # play-all of 4 x 24m
+                1: {9: "0:24:00", 11: "4000000001"},
+                2: {9: "0:24:00", 11: "4000000002"},
+                3: {9: "0:24:00", 11: "4000000003"},
+                4: {9: "0:24:00", 11: "4000000004"},
+            },
+        }
+        err = selection.movie_multi_episode_guard_error(info)
+        self.assertIsNotNone(err)
+
+    def test_rejects_tv_label_with_two_equal_length_episodes(self) -> None:
+        info = {
+            "cinfo": {2: "TRUE_DETECTIVE_S1_D3", 32: "TRUE_DETECTIVE_S1_D3"},
+            "titles": {
+                0: {9: "0:55:10", 11: "9100000001"},
+                1: {9: "0:58:40", 11: "9200000002"},
+            },
+        }
+        err = selection.movie_multi_episode_guard_error(info)
+        self.assertIsNotNone(err)
+        self.assertIn("TRUE_DETECTIVE_S1_D3", err)
+
+    def test_allows_real_movies_alt_cuts_and_bonus_featurettes(self) -> None:
+        # Director's cut + theatrical movie (>75m)
+        alt_cut = {
+            "cinfo": {2: "BLADE_RUNNER", 32: "BLADE_RUNNER"},
+            "titles": {
+                0: {9: "1:57:00", 11: "32000000001"},
+                1: {9: "2:02:00", 11: "33000000002"},
+            },
+        }
+        self.assertIsNone(selection.movie_multi_episode_guard_error(alt_cut))
+
+        # Movie + 3 making-of docs
+        movie_with_docs = {
+            "cinfo": {2: "LOTR_EE_DISC1", 32: "LOTR_EE_DISC1"},
+            "titles": {
+                0: {9: "1:45:00", 11: "35000000001"},
+                1: {9: "0:22:00", 11: "2100000001"},
+                2: {9: "0:23:00", 11: "2200000002"},
+                3: {9: "0:21:00", 11: "2300000003"},
+            },
+        }
+        self.assertIsNone(selection.movie_multi_episode_guard_error(movie_with_docs))
+
+        # Duplicate playlist clones of a single 45m featurette
+        clones = {
+            "cinfo": {2: "SPECIAL_D1", 32: "SPECIAL_D1"},
+            "titles": {
+                0: {9: "0:45:00", 26: "101,102,103"},
+                1: {9: "0:45:00", 26: "101,102,103"},
+                2: {9: "0:45:00", 26: "101,102,103"},
+            },
+        }
+        self.assertIsNone(selection.movie_multi_episode_guard_error(clones))
+
+    def test_ripqueue_cli_exits_4_on_tv_disc_as_movie_and_supports_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "Movies" / "Fake Movie (2024)"
+            target.mkdir(parents=True)
+            q = root / "q.csv"
+            s = root / "state.json"
+            _write_queue_csv(q, f"Fake Movie (2024),movie,0,1,0,0,,,1,{target},BD,,")
+            tv_info = {
+                "cinfo": {2: "FAKE_MOVIE_S1_D1", 32: "FAKE_MOVIE_S1_D1"},
+                "titles": {
+                    0: {9: "0:45:00", 11: "5000000001"},
+                    1: {9: "0:44:00", 11: "5000000002"},
+                    2: {9: "0:46:00", 11: "5000000003"},
+                },
+            }
+            stderr_buf = io.StringIO()
+            argv = [
+                "burndvd-queue",
+                "--queue", str(q),
+                "--state", str(s),
+                "--device", "disc:0",
+                "--non-interactive",
+                "--no-eject",
+                "--no-sound",
+                "--no-subocr",
+            ]
+            with mock.patch.object(sys, "argv", argv),                  mock.patch.object(ripqueue, "check_key_expiry"),                  mock.patch.object(ripqueue, "resolve_makemkv_device", return_value="disc:0"),                  mock.patch.object(ripqueue, "wait_for_disc", return_value=("ok", tv_info)),                  mock.patch.object(ripqueue, "rip") as mock_rip,                  mock.patch.object(sys, "stderr", stderr_buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    ripqueue.main()
+            self.assertEqual(ctx.exception.code, 4)
+            mock_rip.assert_not_called()
+            self.assertIn("--allow-multi-episode-movie", stderr_buf.getvalue())
+            self.assertIn("MOVIE_TV_GUARD", s.with_suffix(".log").read_text(encoding="utf-8"))
+
+            # With --allow-multi-episode-movie, guard is bypassed and rip() is invoked
+            s2 = root / "state2.json"
+            argv2 = argv + ["--allow-multi-episode-movie", "--state", str(s2)]
+            with mock.patch.object(sys, "argv", argv2),                  mock.patch.object(ripqueue, "check_key_expiry"),                  mock.patch.object(ripqueue, "resolve_makemkv_device", return_value="disc:0"),                  mock.patch.object(ripqueue, "wait_for_disc", return_value=("ok", tv_info)),                  mock.patch.object(ripqueue, "rip", return_value=(True, {"files": [], "elapsed_s": 1.0})) as mock_rip2,                  mock.patch.object(ripqueue, "start_background_finalize"):
+                ripqueue.main()
+            mock_rip2.assert_called_once()
+
+
+class Bug7SlotReservationEstimateTests(unittest.TestCase):
+    def test_estimates_playall_episode_count_from_season_median_and_chapters(self) -> None:
+        item = QueueItem(title="Naruto", type="tv-season", season=1, discs=1, target_root="/tmp/Naruto", format="DVD")
+        info_ch = {
+            "cinfo": {2: "NARUTO_D1"},
+            "titles": {0: {8: "28", 9: "1:36:00", 11: "4200000001"}},
+        }
+        # With season_median_s=1440 (24m)
+        self.assertEqual(
+            selection.estimate_tv_disc_episode_count(item, info_ch, [0], season_median_s=1440.0),
+            4,
+        )
+        # Without season_median_s (Disc 1 on empty NAS), uses 28 chapters -> 4 x 7ch (24m)
+        self.assertEqual(
+            selection.estimate_tv_disc_episode_count(item, info_ch, [0], season_median_s=None),
+            4,
+        )
+        # 1 chapter per episode (4 chapters in 96m)
+        info_4ch = {
+            "cinfo": {2: "NARUTO_D1"},
+            "titles": {0: {8: "4", 9: "1:36:00", 11: "4200000001"}},
+        }
+        self.assertEqual(
+            selection.estimate_tv_disc_episode_count(item, info_4ch, [0], season_median_s=None),
+            4,
+        )
+        # --no-split-playall reserves 1
+        self.assertEqual(
+            selection.estimate_tv_disc_episode_count(
+                item, info_ch, [0], season_median_s=1440.0, no_split_playall=True
+            ),
+            1,
+        )
+
+    def test_dedups_angle_clones_and_non_episode_outliers(self) -> None:
+        item = QueueItem(title="Andor", type="tv-season", season=1, discs=1, target_root="/tmp/Andor", format="4K")
+        info = {
+            "cinfo": {2: "ANDOR_D1"},
+            "titles": {
+                0: {8: "6", 9: "0:45:00", 11: "8123456789", 26: "501,502,503"},
+                1: {8: "6", 9: "0:46:00", 11: "8234567891", 26: "504,505,506"},
+                2: {8: "6", 9: "0:44:00", 11: "8345678912", 26: "507,508,509"},
+                # Duplicate angle clone of t00 (same seg_map)
+                3: {8: "6", 9: "0:45:00", 11: "8123456789", 26: "501,502,503"},
+                # Short 18m extra that slipped into raw title_ids
+                4: {8: "2", 9: "0:18:00", 11: "2123456789", 26: "601"},
+            },
+        }
+        self.assertEqual(
+            selection.estimate_tv_disc_episode_count(item, info, [0, 1, 2, 3, 4]),
+            3,
+        )
+
+
+class Bug9LogPidAndCacheIsolationTests(unittest.TestCase):
+    def test_subocr_postrip_log_includes_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            subocr_bin = fake_home / ".local" / "bin" / "subocr"
+            subocr_bin.parent.mkdir(parents=True)
+            subocr_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            captured = []
+
+            def fake_popen(cmd, **kw):
+                captured.append((cmd, kw["stdout"].name))
+                return mock.MagicMock()
+
+            args = SimpleNamespace(no_subocr=False)
+            with mock.patch.object(Path, "home", return_value=fake_home),                  mock.patch.object(ripper.subprocess, "Popen", side_effect=fake_popen):
+                ripper.run_subocr_postrip(args, ["/tmp/ep1.mkv"])
+
+            self.assertEqual(len(captured), 1)
+            log_name = Path(captured[0][1]).name
+            self.assertTrue(
+                log_name.endswith(f"-{os.getpid()}.log"),
+                f"expected PID suffix in {log_name}",
+            )
+
+    def test_pytest_cache_isolation_never_targets_live_home_cache(self) -> None:
+        live_slots = Path.home() / ".cache" / "burndvd" / "active-tv-slots"
+        self.assertNotEqual(metadata.active_tv_slots_dir().resolve(), live_slots.resolve())
+        live_receipts = Path.home() / ".local" / "state" / "burndvd" / "disc-receipts.jsonl"
+        self.assertNotEqual(Path(config.DISC_RECEIPT_DEFAULT).resolve(), live_receipts.resolve())
+
+
+class Bug10DupDiscSurvivingFilesTests(unittest.TestCase):
+    def test_disc_receipt_surviving_files_reports_existing_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            season = root / "TV Shows" / "Andor" / "Season 01"
+            season.mkdir(parents=True)
+            ep1 = season / "Andor - S01E01.mkv"
+            ep2 = season / "Andor - S01E02.mkv"
+            ep1.write_bytes(b"mkv1")
+            ep2.write_bytes(b"mkv2")
+            ledger = root / "receipts.jsonl"
+            item = QueueItem(title="Andor", type="tv-season", season=1, discs=1, target_root=str(season.parent), format="4K")
+            receipts.append_disc_receipt(ledger, item, 1, "abc1234567890fed", [str(ep1), str(ep2)])
+
+            seen, files = receipts.disc_receipt_surviving_files(ledger, "abc1234567890fed")
+            self.assertTrue(seen)
+            self.assertEqual(files, [str(ep1), str(ep2)])
+            self.assertTrue(receipts.disc_receipt_seen(ledger, "abc1234567890fed"))
+
+            # Delete ep1; only surviving ep2 should be reported
+            ep1.unlink()
+            seen2, files2 = receipts.disc_receipt_surviving_files(ledger, "abc1234567890fed")
+            self.assertTrue(seen2)
+            self.assertEqual(files2, [str(ep2)])
+
+            # Delete ep2; receipt is now cleared
+            ep2.unlink()
+            seen3, files3 = receipts.disc_receipt_surviving_files(ledger, "abc1234567890fed")
+            self.assertFalse(seen3)
+            self.assertEqual(files3, [])
+
+    def test_ripqueue_dup_disc_logs_surviving_file_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            show_root = root / "TV Shows" / "Andor"
+            season = show_root / "Season 01"
+            season.mkdir(parents=True)
+            ep1 = season / "Andor - S01E01.mkv"
+            ep1.write_bytes(b"mkv1")
+            ledger = root / "receipts.jsonl"
+            q = root / "q.csv"
+            s = root / "state.json"
+            _write_queue_csv(q, f"Andor,tv-season,1,1,0,0,,,1,{show_root},4K,,")
+            info = {
+                "cinfo": {2: "ANDOR_S1_D1", 32: "ANDOR_S1_D1"},
+                "titles": {0: {9: "0:45:00", 11: "8100000001"}},
+            }
+            fp = ripqueue.disc_content_fingerprint(info)
+            item = QueueItem(title="Andor", type="tv-season", season=1, discs=1, target_root=str(show_root), format="4K")
+            receipts.append_disc_receipt(ledger, item, 1, fp, [str(ep1)])
+
+            stderr_buf = io.StringIO()
+            argv = [
+                "burndvd-queue",
+                "--queue", str(q),
+                "--state", str(s),
+                "--device", "disc:0",
+                "--disc-receipts", str(ledger),
+                "--non-interactive",
+                "--no-eject",
+                "--no-sound",
+                "--no-subocr",
+            ]
+            with mock.patch.object(sys, "argv", argv),                  mock.patch.object(ripqueue, "check_key_expiry"),                  mock.patch.object(ripqueue, "resolve_makemkv_device", return_value="disc:0"),                  mock.patch.object(ripqueue, "wait_for_disc", return_value=("ok", info)),                  mock.patch.object(ripqueue, "rip") as mock_rip,                  mock.patch.object(sys, "stderr", stderr_buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    ripqueue.main()
+            self.assertEqual(ctx.exception.code, 4)
+            mock_rip.assert_not_called()
+            self.assertIn(str(ep1), stderr_buf.getvalue())
+            log_txt = s.with_suffix(".log").read_text(encoding="utf-8")
+            self.assertIn("DUP_DISC", log_txt)
+            self.assertIn(str(ep1), log_txt)
+
+
+if __name__ == "__main__":
+    unittest.main()

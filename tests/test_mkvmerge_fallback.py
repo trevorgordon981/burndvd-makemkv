@@ -327,7 +327,7 @@ class TestRipperMkvmergeFallbackIntegration(unittest.TestCase):
 
             with mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "staging"), \
                  mock.patch.object(burndvd.nas, "LOCAL_LOCK_BASE", root / "locks"), \
-                 mock.patch.object(ripper, "_free_gb", return_value=500.0), \
+                 mock.patch.object(ripper, "_free_gb", return_value=500.0), mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]), \
                  mock.patch.object(ripper.subprocess, "Popen", side_effect=fake_makemkv_fail), \
                  mock.patch.object(ripper, "mkvmerge_fallback_rip", side_effect=fake_fallback), \
                  mock.patch.object(ripper, "ffprobe_dur_s", return_value=1440.0), \
@@ -367,7 +367,7 @@ class TestRipperMkvmergeFallbackIntegration(unittest.TestCase):
 
             with mock.patch.object(ripper, "LOCAL_STAGING_BASE", root / "staging"), \
                  mock.patch.object(burndvd.nas, "LOCAL_LOCK_BASE", root / "locks"), \
-                 mock.patch.object(ripper, "_free_gb", return_value=500.0), \
+                 mock.patch.object(ripper, "_free_gb", return_value=500.0), mock.patch.object(ripper._probe, "_optical_mounts", return_value=[]), \
                  mock.patch.object(
                      ripper.subprocess,
                      "Popen",
