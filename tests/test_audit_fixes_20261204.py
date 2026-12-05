@@ -443,3 +443,43 @@ class Bug10DupDiscSurvivingFilesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_avatar_subset_playlist_dedup_sd_extra_and_playall_order():
+    """Avatar Book 1 Blu-ray: drops 8 no-intro subset playlists + 1.1 GB SD extra and orders E01 (t17/00601.mpls) first."""
+    from burndvd.models import QueueItem
+    from burndvd.selection import select_titles
+
+    info = {
+        "titles": {
+            # Bare episode bodies (no intro)
+            0: {9: "0:23:39", 11: "5666961408", 16: "01601.mpls", 26: "1062"},
+            1: {9: "0:21:40", 11: "5187803136", 16: "01610.mpls", 26: "1087"},
+            2: {9: "0:22:36", 11: "5415929856", 16: "01617.mpls", 26: "1094"},
+            3: {9: "0:22:21", 11: "5348401152", 16: "01618.mpls", 26: "1095"},
+            4: {9: "0:22:46", 11: "5449365504", 16: "01619.mpls", 26: "1096"},
+            5: {9: "0:23:04", 11: "5508077568", 16: "01620.mpls", 26: "1097"},
+            6: {9: "0:23:07", 11: "5512839168", 16: "01621.mpls", 26: "1098"},
+            7: {9: "0:22:24", 11: "5350189056", 16: "01622.mpls", 26: "1099"},
+            # Play-all
+            8: {9: "3:07:12", 11: "44753098752", 16: "00600.mpls", 26: "1100,1062,1086,1087,1088,1094,1089,1095,1090,1096,1091,1097,1092,1098,1093,1099"},
+            # Full episodes with intro/recap (E02..E08 at t10..t16, E01 at t17!)
+            10: {9: "0:22:28", 11: "5375606784", 16: "00602.mpls", 26: "1100,1086,1087"},
+            11: {9: "0:23:25", 11: "5580000000", 16: "00603.mpls", 26: "1100,1088,1094"},
+            12: {9: "0:23:09", 11: "5520000000", 16: "00604.mpls", 26: "1100,1089,1095"},
+            13: {9: "0:23:34", 11: "5600000000", 16: "00605.mpls", 26: "1100,1090,1096"},
+            14: {9: "0:23:52", 11: "5680000000", 16: "00606.mpls", 26: "1100,1091,1097"},
+            15: {9: "0:23:55", 11: "5690000000", 16: "00607.mpls", 26: "1100,1092,1098"},
+            16: {9: "0:23:12", 11: "5530000000", 16: "00608.mpls", 26: "1100,1093,1099"},
+            17: {9: "0:23:40", 11: "5670000000", 16: "00601.mpls", 26: "1100,1062"},
+            # SD 24m bonus featurette (like Disc 2 t18)
+            18: {9: "0:24:26", 11: "1180000000", 16: "00251.mpls", 26: "500"},
+        },
+        "streams": {
+            **{tid: {0: {19: "1920x1080"}} for tid in list(range(9)) + list(range(10, 18))},
+            18: {0: {19: "720x480"}},
+        },
+    }
+    item = QueueItem(title="Avatar - The Last Airbender", type="tv-season", season=1, episode_start=1, discs=1, target_root="/tmp/tv", format="BD")
+    picked = select_titles(item, info)
+    assert picked == [17, 10, 11, 12, 13, 14, 15, 16]

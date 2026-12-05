@@ -3454,6 +3454,15 @@ def _rip_impl(
                         }
                     )
             else:
+                if not used_fallback and title_ids:
+                    tid_order = {tid: idx for idx, tid in enumerate(title_ids)}
+                    rips = sorted(
+                        rips,
+                        key=lambda p: (
+                            tid_order.get(title_num_from_filename(p.name), len(title_ids)),
+                            p.name,
+                        ),
+                    )
                 for i, src in enumerate(rips):
                     ep = start_ep + i
                     tnum = title_num_from_filename(src.name)

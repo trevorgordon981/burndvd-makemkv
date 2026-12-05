@@ -596,6 +596,132 @@ def play_all_title_ids(
     return out
 
 
+def _title_video_height(info: dict, tid: int) -> int:
+    """Return primary video stream height from MakeMKV SINFO attr 19 (e.g. '1920x1080' -> 1080), or 0."""
+    streams = (info.get("streams") or {}).get(tid) or {}
+    if isinstance(streams, dict):
+        for sdata in streams.values():
+            if not isinstance(sdata, dict):
+                continue
+            res = str(sdata.get(19) or "").strip()
+            m = re.match(r"^(\d{3,4})x(\d{3,4})$", res)
+            if m:
+                return int(m.group(2))
+    return 0
+
+
+def _mpls_num(tmeta: dict) -> int | None:
+    src = str((tmeta or {}).get(16) or "").strip()
+    m = re.match(r"^0*(\d+)\.mpls$", src, re.IGNORECASE)
+    return int(m.group(1)) if m else None
+
+
+def _dedup_and_order_tv_episode_titles(
+    eps: list[int],
+    info: dict,
+    *,
+    protected: set[int],
+    play_all: set[int],
+) -> list[int]:
+    """Drop strict-subset duplicate playlists (e.g. no-intro copies) and SD extras on HD TV discs,
+    and preserve canonical play-all / MPLS episode order when subsets were removed."""
+    if len(eps) < 2:
+        return list(eps)
+    titles = info.get("titles") or {}
+
+    # 1. Drop SD bonus featurettes mixed into HD Blu-ray TV episode clusters (e.g. 1.1 GB 480p vs 5.0 GB 1080p)
+    sizes = {tid: _title_size_bytes(titles.get(tid) or {}) for tid in eps}
+    heights = {tid: _title_video_height(info, tid) for tid in eps}
+    hd_sizes = [sizes[tid] for tid in eps if heights[tid] >= 1000 or sizes[tid] >= 2_500_000_000]
+    if len(hd_sizes) >= 2:
+        med_hd = _median([float(x) for x in hd_sizes])
+        filtered_hd: list[int] = []
+        for tid in eps:
+            if tid in protected:
+                filtered_hd.append(tid)
+                continue
+            h = heights[tid]
+            sz = sizes[tid]
+            is_sd_res = 0 < h < 720
+            is_tiny_size = med_hd > 0 and 0 < sz < (0.40 * med_hd)
+            if is_sd_res or is_tiny_size:
+                continue
+            filtered_hd.append(tid)
+        if filtered_hd:
+            eps = filtered_hd
+
+    # 2. Drop strict-subset and exact-duplicate segment-map playlists (e.g. Avatar bare body {1087} vs full {1100,1086,1087})
+    seg_sets: dict[int, set[str]] = {}
+    durs: dict[int, int] = {}
+    for tid in eps:
+        tmeta = titles.get(tid) or {}
+        seg_raw = str(tmeta.get(26) or "").strip()
+        if seg_raw:
+            seg_sets[tid] = _seg_tokens(seg_raw)
+        durs[tid] = parse_duration(tmeta.get(9, "0:00:00"))
+
+    dropped: set[int] = set()
+    for a in eps:
+        if a in protected or a not in seg_sets or not seg_sets[a]:
+            continue
+        sa = seg_sets[a]
+        da = durs[a]
+        for b in eps:
+            if b == a or b in dropped or b not in seg_sets:
+                continue
+            sb = seg_sets[b]
+            db = durs[b]
+            # Strict subset: A is a trimmed/no-intro subset of similar-length episode B
+            if sa < sb and (da <= 0 or db <= 0 or db <= 1.35 * da):
+                dropped.add(a)
+                break
+            # Identical segment map: keep higher size / earlier tid
+            if sa == sb and (sizes.get(b, 0) > sizes.get(a, 0) or (sizes.get(b, 0) == sizes.get(a, 0) and b < a)):
+                dropped.add(a)
+                break
+
+    surviving = [tid for tid in eps if tid not in dropped]
+    if not dropped or len(surviving) < 2:
+        return surviving
+
+    # 3. Order surviving titles by play-all segment sequence (authoritative disc playback order),
+    # falling back to numeric .mpls order when all surviving titles are .mpls playlists.
+    pa_seg_order: list[str] = []
+    for pa_tid in sorted(play_all):
+        pa_raw = str((titles.get(pa_tid) or {}).get(26) or "").strip()
+        if pa_raw:
+            pa_seg_order = [tok.strip() for tok in pa_raw.split(",") if tok.strip()]
+            if len(pa_seg_order) >= len(surviving):
+                break
+
+    if pa_seg_order:
+        # Shared intro/recap tokens appear in multiple episodes; use each title's non-shared body token(s)
+        tok_freq: dict[str, int] = {}
+        for tid in surviving:
+            for tok in seg_sets.get(tid, ()):
+                tok_freq[tok] = tok_freq.get(tok, 0) + 1
+        pos_map = {tok: idx for idx, tok in enumerate(pa_seg_order)}
+
+        def _pa_key(tid: int) -> tuple[int, int]:
+            toks = seg_sets.get(tid, set())
+            unique_toks = [t for t in toks if tok_freq.get(t, 0) == 1 and t in pos_map]
+            if unique_toks:
+                return (min(pos_map[t] for t in unique_toks), tid)
+            any_toks = [t for t in toks if t in pos_map]
+            if any_toks:
+                return (max(pos_map[t] for t in any_toks), tid)
+            return (10**9, tid)
+
+        keys = [_pa_key(tid) for tid in surviving]
+        if all(k[0] < 10**9 for k in keys):
+            return sorted(surviving, key=_pa_key)
+
+    mpls_vals = {tid: _mpls_num(titles.get(tid) or {}) for tid in surviving}
+    if all(v is not None for v in mpls_vals.values()):
+        return sorted(surviving, key=lambda tid: (mpls_vals[tid], tid))
+    return surviving
+
+
 def select_titles(
     item: QueueItem,
     info: dict,
@@ -675,7 +801,12 @@ def select_titles(
         season_median_s=season_median_s,
         title_groups=_extract_title_groups(info),
     )
-    return eps
+    return _dedup_and_order_tv_episode_titles(
+        eps,
+        info,
+        protected=protected,
+        play_all=play_all,
+    )
 
 
 def log_title_audit(
