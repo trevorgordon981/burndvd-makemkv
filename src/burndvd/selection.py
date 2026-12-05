@@ -1045,6 +1045,23 @@ def planned_rip_selectors(
             if primary_pa is not None:
                 keep_ids = sorted({primary_pa} | (protected_tids & set(titles.keys())))
                 return [str(tid) for tid in keep_ids], skippable
+            if title_ids:
+                seen_keep: set[int] = set()
+                keep_ids: list[int] = []
+                for tid in title_ids:
+                    if (
+                        tid in titles
+                        and (tid in protected_tids or tid not in skippable)
+                        and tid not in seen_keep
+                    ):
+                        keep_ids.append(tid)
+                        seen_keep.add(tid)
+                for tid in sorted(protected_tids & set(titles.keys())):
+                    if tid not in seen_keep:
+                        keep_ids.append(tid)
+                        seen_keep.add(tid)
+                if keep_ids:
+                    return [str(tid) for tid in keep_ids], skippable
             ep_floor = (
                 season_bounds[0] if season_bounds is not None else float(TV_MIN_DUR_S)
             )

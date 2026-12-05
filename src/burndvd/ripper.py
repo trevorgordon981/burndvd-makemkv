@@ -3834,6 +3834,9 @@ def header(state: dict, item: QueueItem, disc_n: int) -> None:
     print(f"{C.B}{'=' * 72}{C.R}")
 
 
+NON_INTERACTIVE_NO_DISC_TIMEOUT_S = 60
+
+
 def wait_for_disc(args, state: dict):
     print(f"\n{C.CYA}Insert disc, or press Enter for menu...{C.R}", flush=True)
     last_poll_print = 0.0
@@ -3841,6 +3844,7 @@ def wait_for_disc(args, state: dict):
     last_dropoff_hint = 0.0
     poll_stdin = not getattr(args, "non_interactive", False)
     fail_since = None
+    no_disc_since = None
     respins = 0
     force_probe_refresh = False
     while True:
@@ -3869,6 +3873,7 @@ def wait_for_disc(args, state: dict):
             )
             last_poll_print = now
         if disc_present(args):
+            no_disc_since = None
             if fail_since is None:
                 fail_since = now
             if now - fail_since >= RESPIN_AFTER_S and respins < MAX_RESPINS:
@@ -3899,6 +3904,29 @@ def wait_for_disc(args, state: dict):
             time.sleep(PROBE_COOLDOWN_S)
         else:
             fail_since = None
+            if not poll_stdin:
+                if no_disc_since is None:
+                    no_disc_since = now
+                if now - no_disc_since >= NON_INTERACTIVE_NO_DISC_TIMEOUT_S:
+                    print(
+                        f"\n{C.RED}No readable disc detected for "
+                        f"{int(now - no_disc_since)}s in non-interactive mode; "
+                        f"drive media dropped/wedged.{C.R}",
+                        flush=True,
+                    )
+                    append_log(
+                        args,
+                        f"FAIL  non-interactive probe timed out with no readable media "
+                        f"after {int(now - no_disc_since)}s; "
+                        f"surfacing as ('error','drive_media_dropped')",
+                    )
+                    return (
+                        "error",
+                        {
+                            "reason": "drive_media_dropped",
+                            "elapsed_s": int(now - started),
+                        },
+                    )
         if now - started > 120 and now - last_dropoff_hint > 60:
             if _probe._LAST_PROBE_ACTIVITY < now - 30:
                 print(

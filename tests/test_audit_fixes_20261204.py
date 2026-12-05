@@ -483,3 +483,122 @@ def test_avatar_subset_playlist_dedup_sd_extra_and_playall_order():
     item = QueueItem(title="Avatar - The Last Airbender", type="tv-season", season=1, episode_start=1, discs=1, target_root="/tmp/tv", format="BD")
     picked = select_titles(item, info)
     assert picked == [17, 10, 11, 12, 13, 14, 15, 16]
+
+
+class TestAvatarSelectorAndDriveWedgeFixes(unittest.TestCase):
+    def test_planned_rip_selectors_skip_extras_honors_deduped_title_ids_and_budget(self) -> None:
+        """Under --no-extras, planned_rip_selectors and staging_space_requirement must
+        honor deduplicated title_ids (and order) instead of re-adding skipped duplicates
+        and SD featurettes."""
+        titles = {}
+        streams = {}
+        # t00..t07: no-intro strict-subset duplicates (22m30s, 5.0 GB)
+        for i in range(8):
+            seg = f"{100 + i}"
+            titles[i] = {9: "0:22:30", 11: str(5_000_000_000), 16: f"0000{i}.mpls", 26: seg}
+            streams[i] = {0: {19: "1920x1080"}}
+        # t08: 3h07m play-all covering t17 first, then t10..t16
+        pa_segs = ["1", "107", "2"] + [s for idx in range(7) for s in ("1", str(100 + idx), "2")]
+        titles[8] = {
+            9: "3:07:00",
+            11: str(41_600_000_000),
+            16: "00008.mpls",
+            26: ",".join(pa_segs),
+        }
+        streams[8] = {0: {19: "1920x1080"}}
+        # t10..t16: full HD episodes 2..8 (23m30s, 5.2 GB)
+        for idx in range(7):
+            tid = 10 + idx
+            titles[tid] = {
+                9: "0:23:30",
+                11: str(5_200_000_000),
+                16: f"000{tid}.mpls",
+                26: f"1,{100 + idx},2",
+            }
+            streams[tid] = {0: {19: "1920x1080"}}
+        # t17: full HD episode 1 (listed last in disc table, first in play-all)
+        titles[17] = {
+            9: "0:23:40",
+            11: str(5_200_000_000),
+            16: "00017.mpls",
+            26: "1,107,2",
+        }
+        streams[17] = {0: {19: "1920x1080"}}
+        # t18: 24m26s SD bonus featurette (1.1 GB, 480p)
+        titles[18] = {
+            9: "0:24:26",
+            11: str(1_100_000_000),
+            16: "00018.mpls",
+            26: "200",
+        }
+        streams[18] = {0: {19: "720x480"}}
+
+        info = {"cinfo": {2: "Avatar_Book_1_Disc_1"}, "titles": titles, "streams": streams}
+        item = QueueItem(
+            title="Avatar - The Last Airbender",
+            type="tv-season",
+            discs=1,
+            target_root="/Volumes/Media/TV Shows/Avatar - The Last Airbender",
+            format="BD",
+            season=1,
+        )
+
+        selected = selection.select_titles(item, info)
+        self.assertEqual(selected, [17, 10, 11, 12, 13, 14, 15, 16])
+
+        sels, skipped = selection.planned_rip_selectors(
+            item, info, selected, skip_extras=True
+        )
+        self.assertEqual(skipped, {8})
+        self.assertEqual(sels, ["17", "10", "11", "12", "13", "14", "15", "16"])
+
+        need_gb, selected_gb, legacy = selection.staging_space_requirement(
+            item, info, selected, split_playall=True, skip_extras=True
+        )
+        self.assertFalse(legacy)
+        self.assertIsNotNone(selected_gb)
+        # 8 * 5.2 GB = 41.6 GB (must NOT include the 8 skipped duplicates or SD extra)
+        self.assertAlmostEqual(selected_gb, 41.6, delta=0.5)
+        self.assertLess(need_gb, 60.0)
+
+    def test_wait_for_disc_non_interactive_aborts_on_dropped_media(self) -> None:
+        """Non-interactive wait_for_disc must not poll forever when a wedged drive
+        drops media (disc_present() == False)."""
+        fake_now = [1000.0]
+
+        def advance_time():
+            fake_now[0] += 25.0
+            return fake_now[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(
+                non_interactive=True,
+                device="disc:0",
+                state=str(Path(tmp) / "state.json"),
+            )
+            with mock.patch.object(ripper, "probe_disc", return_value=None), \
+                 mock.patch.object(ripper, "disc_present", return_value=False), \
+                 mock.patch.object(ripper.time, "sleep", return_value=None), \
+                 mock.patch.object(ripper.time, "time", side_effect=advance_time):
+                kind, payload = ripper.wait_for_disc(args, {"completed": []})
+
+        self.assertEqual(kind, "error")
+        self.assertEqual(payload["reason"], "drive_media_dropped")
+
+    def test_wait_for_disc_non_interactive_recovers_if_disc_reappears(self) -> None:
+        """Transient disc_present() == False followed by a valid probe still succeeds."""
+        fake_info = {"cinfo": {2: "RECOVERED"}, "titles": {0: {9: "0:22:00"}}}
+        probes = iter([None, fake_info])
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(
+                non_interactive=True,
+                device="disc:0",
+                state=str(Path(tmp) / "state.json"),
+            )
+            with mock.patch.object(ripper, "probe_disc", side_effect=lambda *a, **kw: next(probes)), \
+                 mock.patch.object(ripper, "disc_present", return_value=False), \
+                 mock.patch.object(ripper.time, "sleep", return_value=None):
+                kind, payload = ripper.wait_for_disc(args, {"completed": []})
+
+        self.assertEqual(kind, "disc")
+        self.assertEqual(payload, fake_info)

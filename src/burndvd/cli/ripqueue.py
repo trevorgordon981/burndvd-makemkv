@@ -586,19 +586,22 @@ def _run_queue_session_body(
         if kind == "error":
             print(
                 f"{C.RED}Probe gave up: {payload.get('reason', '?')}; "
-                f"advancing per --on-fail={args.on_fail}.{C.R}"
+                f"handling per --on-fail={args.on_fail}.{C.R}"
             )
             append_log(
                 args,
                 f"FAIL  {item.title} disc{disc_n} probe gave up "
                 f"({payload.get('reason')}); --on-fail={args.on_fail}",
             )
-            if args.on_fail == "abort":
+            eject(args)
+            if args.on_fail == "abort" or (
+                getattr(args, "non_interactive", False) and args.on_fail == "retry"
+            ):
+                _persist_committed_state()
                 sys.exit(2)
             state["current_index"] += 1
             state["disc_index_in_item"] = 0
             _sync_committed_on_skip()
-            eject(args)
             continue
         info = payload
         if info is None:
