@@ -114,6 +114,14 @@ BUILTIN_STUDIO_ALIASES: dict[str, str] = {
     "fullmetalalchemistbrotherhood": "Fullmetal Alchemist: Brotherhood",
     "gundamwing": "Mobile Suit Gundam Wing",
     "peanutsholidayspecials": "Peanuts Holiday Specials (4-Pack)",
+    "avatarbook1": "Avatar: The Last Airbender",
+    "avatarbook2": "Avatar: The Last Airbender",
+    "avatarbook3": "Avatar: The Last Airbender",
+    "avatarbookone": "Avatar: The Last Airbender",
+    "avatarbooktwo": "Avatar: The Last Airbender",
+    "avatarbookthree": "Avatar: The Last Airbender",
+    "avatarthelastairbender": "Avatar: The Last Airbender",
+    "atla": "Avatar: The Last Airbender",
 }
 
 
@@ -169,6 +177,7 @@ TV_RANGE_TAIL_RE = re.compile(
     r"(?:\s+S\d{1,2}\s*E\d{1,4}(?:\s*[-–—\s]\s*E?\d{1,4})?"
     r"|\s+S(?:eason)?\s*\d{1,2}(?:\s*D(?:isc)?\s*\d{1,2})?"
     r"|\s+(?:ep(?:isodes?)?\s*)?\d{1,4}\s*[-–—\s]+\d{1,4}"
+    r"|\s+Book\s+(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)(?:\s+(?:water|earth|fire|air|spirits|change|balance))?(?:\s*D(?:isc|isk)?\s*\d{1,2})?"
     r"|\s+(?:Part|Set|Vol(?:ume)?|Box(?:\s*Set)?)\s*\d{1,2}(?:\s*D(?:isc)?\s*\d{1,2})?)\s*$",
     re.IGNORECASE,
 )

@@ -453,6 +453,25 @@ def parse_volume_guess(volume_name: str) -> dict[str, Any]:
             "confidence": "high",
         }
 
+    # Pattern 3c: "Avatar Book 1 Disc 1", "Avatar Book One Water Disc 2", "Legend of Korra Book 2 D1"
+    m = re.match(
+        r"^(.+?)\s+book\s+(?:(\d{1,2})|(one|two|three|four|five|six|seven|eight|nine|ten))(?:\s+(?:water|earth|fire|air|spirits|change|balance))?(?:\s*(?:d(?:isc|isk)?)\s*(\d{1,2}))?\b",
+        normalized,
+        re.IGNORECASE,
+    )
+    if m:
+        p3c_season = int(m.group(2)) if m.group(2) else _season_word_map.get((m.group(3) or "").lower(), 1)
+        p3c_disc = int(m.group(4)) if m.group(4) else disc_num
+        return {
+            "media_type": "tv-season",
+            "title": smart_title(m.group(1)),
+            "season": p3c_season,
+            "disc_num": p3c_disc,
+            "episode_start": 1,
+            "episode_end": None,
+            "confidence": "high",
+        }
+
     # Pattern 4: "Dragon Ball Super Part 10 Disc 1" / "Naruto Set 5 Disc 2"
     m = re.match(
         r"^(.+?)\s+(?:Part|Set|Vol(?:ume)?|Box(?:\s*Set)?)\s*(\d{1,2})(?:\s*(?:D(?:isc|isk)?)\s*(\d{1,2}))?\b",

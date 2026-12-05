@@ -475,3 +475,45 @@ def test_bug8_transient_backoff_escalates_and_resets_without_poisoning_bad_discs
     )
     ripper.reconcile_outcomes(state, persist=False)
     assert "warrior" not in state["transient_backoffs"]
+
+
+def test_book_season_parsing_and_avatar_tv_vs_movie(tmp_path):
+    """Avatar_Book_1_Disc_1 parses as TV Season 1 (Avatar: The Last Airbender) without breaking Avatar (2009) or The Jungle Book."""
+    import json
+    import catalog_matcher
+    import drive_monitor
+    import auto_ripper
+
+    g1 = drive_monitor.parse_volume_guess("Avatar_Book_1_Disc_1")
+    assert g1["media_type"] == "tv-season"
+    assert g1["season"] == 1
+    assert g1["disc_num"] == 1
+
+    g2 = drive_monitor.parse_volume_guess("Avatar_Book_2_Disc_3")
+    assert g2["media_type"] == "tv-season"
+    assert g2["season"] == 2
+    assert g2["disc_num"] == 3
+
+    g_jb = drive_monitor.parse_volume_guess("THE_JUNGLE_BOOK_UHD")
+    assert g_jb["media_type"] == "movie"
+    assert g_jb["season"] is None
+
+    cat_path = tmp_path / "catalog.json"
+    cat_path.write_text(json.dumps({
+        "movies": [
+            {"title": "Avatar", "canonical_title": "Avatar (2009)", "year": "2009", "tab": "Movies", "row": 1, "owned": "Yes"},
+            {"title": "Avatar: The Way of Water", "canonical_title": "Avatar: The Way of Water (2022)", "year": "2022", "tab": "Movies", "row": 2, "owned": "Yes"},
+        ],
+        "tv_shows": [
+            {"title": "Avatar: The Last Airbender", "canonical_title": "Avatar: The Last Airbender", "year": "2005", "tab": "TV Shows", "row": 3, "owned": "Yes"},
+        ],
+    }), encoding="utf-8")
+    store = catalog_matcher.CatalogStore(catalog_path=cat_path, aliases_path=tmp_path / "aliases.json", ledger_path=tmp_path / "ledger.json")
+    cm_tv = store.match_disc_to_catalog("Avatar_Book_1_Disc_1", media_type_hint=g1["media_type"])
+    assert cm_tv.matched and cm_tv.tab == "TV Shows" and cm_tv.canonical_title == "Avatar: The Last Airbender"
+    meta_tv = auto_ripper.normalize_volume_metadata("Avatar_Book_1_Disc_1", nas_root=tmp_path, catalog_match=cm_tv)
+    assert meta_tv["media_type"] == "tv-season" and meta_tv["season"] == 1 and meta_tv["disc_num"] == 1
+    assert meta_tv["target_root"].endswith("TV Shows/Avatar - The Last Airbender")
+
+    cm_mov = store.match_disc_to_catalog("AVATAR_UHD", media_type_hint="movie")
+    assert cm_mov.matched and cm_mov.tab == "Movies" and cm_mov.canonical_title == "Avatar (2009)"
