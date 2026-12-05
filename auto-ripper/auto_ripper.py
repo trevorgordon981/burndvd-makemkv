@@ -460,6 +460,22 @@ def normalize_volume_metadata(
         title = catalog_match.canonical_title
         if catalog_match.media_type in {"movie", "tv-season"}:
             media_type = catalog_match.media_type
+    elif (
+        catalog_match is not None
+        and not catalog_match.matched
+        and disc_num is not None
+        and getattr(catalog_match, "candidates", None)
+    ):
+        top_cands = [c for c in catalog_match.candidates if isinstance(c, dict) and float(c.get("score") or 0) >= 0.80]
+        if top_cands and all(c.get("tab") == "TV Shows" for c in top_cands):
+            media_type = "tv-season"
+
+    if media_type == "tv-season":
+        m_cat_season = re.search(r"\s*\(\s*season\s+(\d{1,2})\s*\)\s*$", title, re.IGNORECASE)
+        if m_cat_season:
+            if season is None:
+                season = int(m_cat_season.group(1))
+            title = title[:m_cat_season.start()].strip()
 
     if media_type == "tv-season" and season is None:
         season = 1
@@ -627,6 +643,9 @@ def check_nas_duplicate(
         return None
 
     if media_type == "movie":
+        disc_num_val = meta.get("disc_num")
+        if disc_num_val is not None and int(disc_num_val) >= 2:
+            return None
         for lib_name in ("Movies 4K", "Movies"):
             lib_dir = nas_root / lib_name
             if not lib_dir.is_dir():
@@ -671,12 +690,36 @@ def check_nas_duplicate(
     vol_key = _normalize_label(raw_vol)
     if vol_key and completed_volumes and vol_key in completed_volumes:
         rec = completed_volumes[vol_key]
-        return {
-            "matched": True,
-            "library": "completed_history",
-            "existing_path": rec.get("target_root") or "",
-            "reason": f"volume_already_ripped:{raw_vol}",
-        }
+        rec_root = str(rec.get("target_root") or "")
+        rec_root_l = rec_root.lower().rstrip("/")
+        rec_was_movie = rec_root_l.endswith("/movies") or rec_root_l.endswith("/movies 4k")
+        nas_tv_verified = False
+        if not rec_was_movie:
+            actual_eps: set[tuple[int, int]] = set()
+            if season is not None:
+                for lib_name in ("TV Shows 4K", "TV Shows"):
+                    lib_dir = nas_root / lib_name
+                    if not lib_dir.is_dir():
+                        continue
+                    try:
+                        for entry in lib_dir.iterdir():
+                            if entry.is_dir() and not entry.name.startswith(".") and (target_keys & title_match_keys(entry.name)):
+                                actual_eps |= _collect_tv_episodes(entry, int(season))
+                    except OSError:
+                        continue
+            if season is not None and ep_start is not None and ep_end is not None and ep_end >= ep_start:
+                wanted_rec = {(int(season), ep) for ep in range(int(ep_start), int(ep_end) + 1)}
+                nas_tv_verified = wanted_rec.issubset(actual_eps)
+            else:
+                min_eps = int(meta.get("expected_disc_episodes") or rec.get("expected_disc_episodes") or 2)
+                nas_tv_verified = len(actual_eps) >= max(1, min_eps)
+        if nas_tv_verified:
+            return {
+                "matched": True,
+                "library": "completed_history",
+                "existing_path": rec_root,
+                "reason": f"volume_already_ripped:{raw_vol}",
+            }
 
     if season is not None and ep_start is not None and ep_end is not None and ep_end >= ep_start:
         wanted = {(int(season), ep) for ep in range(int(ep_start), int(ep_end) + 1)}

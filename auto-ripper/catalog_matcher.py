@@ -801,12 +801,17 @@ class CatalogStore:
             )
 
         # Ambiguity guard: reject near-tie between two distinct catalog titles unless top is near-exact
+        # or strictly preferred because only the top candidate is owned in the tracker.
         if len(scored) > 1:
             second = scored[1]
+            _owned_vals = {"yes", "true", "1", "y", "owned"}
+            best_owned = str(getattr(best, "owned", "") or "").strip().lower() in _owned_vals
+            second_owned = str(getattr(second, "owned", "") or "").strip().lower() in _owned_vals
             if (
                 _norm_key(second.canonical_title) != _norm_key(best.canonical_title)
                 and best.score < 0.95
                 and (best.score - second.score) < 0.04
+                and not (best_owned and not second_owned)
             ):
                 return CatalogMatchResult(
                     volume_name=raw,
