@@ -517,3 +517,85 @@ def test_book_season_parsing_and_avatar_tv_vs_movie(tmp_path):
 
     cm_mov = store.match_disc_to_catalog("AVATAR_UHD", media_type_hint="movie")
     assert cm_mov.matched and cm_mov.tab == "Movies" and cm_mov.canonical_title == "Avatar (2009)"
+
+
+def test_auto_eject_unrecoverable_vs_keep_retryable(tmp_path):
+    """Un-restartable failures auto-eject confirmed optical drives; retryable issues and active rips keep the disc in."""
+    import auto_ripper
+
+    ejected_cmds = []
+    fake_now = [10000.0]
+
+    def fake_run_cmd(cmd, timeout=10.0):
+        if cmd[:2] == ["diskutil", "info"]:
+            dev = cmd[2]
+            if dev == "/dev/disk5":
+                return 0, "Device Node: /dev/disk5\nOptical Media Type: BD-ROM\nOptical Drive Type: BD-RE BU40N\n", ""
+            if dev == "/dev/disk9":
+                return 0, "Device Node: /dev/disk9\nSolid State: Yes\nProtocol: USB\n", ""
+            return 1, "", "not found"
+        if cmd[:2] == ["diskutil", "eject"]:
+            ejected_cmds.append(cmd[2])
+            return 0, f"Disk {cmd[2]} ejected", ""
+        return 0, "", ""
+
+    ripper = auto_ripper.AutoRipper(
+        volumes_dir=tmp_path / "Volumes",
+        nas_root=tmp_path / "nas",
+        cache_dir=tmp_path / "cache",
+        logs_dir=tmp_path / "logs",
+        state_path=tmp_path / "state.json",
+        global_lock_path=tmp_path / "global.lock",
+        locks_dir=tmp_path / "locks",
+        run_cmd=fake_run_cmd,
+        now_fn=lambda: fake_now[0],
+        sleep_fn=lambda _: None,
+    )
+    state = {"auto_ejected_discs": {}}
+
+    ok = ripper._eject_unrecoverable_optical_disc(
+        disk_id="disk5",
+        device_node="/dev/disk5",
+        reason="bad_disc:read_crc_error",
+        state=state,
+        dedup_key="bad:scratched:disk5",
+        active_disk_ids=set(),
+        dry_run=False,
+    )
+    assert ok is True
+    assert ejected_cmds == ["/dev/disk5"]
+
+    ok_dup = ripper._eject_unrecoverable_optical_disc(
+        disk_id="disk5",
+        device_node="/dev/disk5",
+        reason="bad_disc:read_crc_error",
+        state=state,
+        dedup_key="bad:scratched:disk5",
+        active_disk_ids=set(),
+        dry_run=False,
+    )
+    assert ok_dup is False
+    assert ejected_cmds == ["/dev/disk5"]
+
+    ok_active = ripper._eject_unrecoverable_optical_disc(
+        disk_id="disk5",
+        device_node="/dev/disk5",
+        reason="mount_unreadable:io",
+        state=state,
+        dedup_key="unreadable:disk5",
+        active_disk_ids={"disk5"},
+        dry_run=False,
+    )
+    assert ok_active is False
+
+    ok_nonopt = ripper._eject_unrecoverable_optical_disc(
+        disk_id="disk9",
+        device_node="/dev/disk9",
+        reason="bad_disc:err",
+        state=state,
+        dedup_key="bad:usb:disk9",
+        active_disk_ids=set(),
+        dry_run=False,
+    )
+    assert ok_nonopt is False
+    assert ejected_cmds == ["/dev/disk5"]

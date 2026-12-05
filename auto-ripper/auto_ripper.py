@@ -121,6 +121,9 @@ TV_FOLDER_BILINGUAL_EQUIVALENTS: dict[str, set[str]] = {
 }
 TRANSIENT_BACKOFF_STEPS_SECONDS: tuple[float, ...] = (60.0, 120.0, 180.0)
 TRANSIENT_BACKOFF_STALE_SECONDS: float = 1800.0
+UNREADABLE_OPTICAL_EJECT_MIN_SCANS: int = 2
+UNREADABLE_OPTICAL_EJECT_MIN_SECONDS: float = 60.0
+AUTO_EJECT_DEDUP_SECONDS: float = 600.0
 EPISODE_TAG_RE = re.compile(r"\bS(\d{1,2})E(\d{1,4})(?:\s*[-–]\s*E?(\d{1,4}))?\b", re.IGNORECASE)
 NOTES_VOLUME_RE = re.compile(r"\(([^()]+)\)\s*$")
 
@@ -1504,6 +1507,8 @@ class AutoRipper:
             state["version"] = STATE_VERSION
         state.setdefault("bad_discs", {})
         state.setdefault("transient_backoffs", {})
+        state.setdefault("unreadable_optical_streaks", {})
+        state.setdefault("auto_ejected_discs", {})
         state.setdefault("cleared_cooldowns", {})
         state.setdefault("completed_volumes", {})
         state.setdefault("unmatched_volumes", {})
@@ -2231,6 +2236,70 @@ class AutoRipper:
                 return d
         return None
 
+    def _eject_unrecoverable_optical_disc(
+        self,
+        *,
+        disk_id: Optional[str],
+        device_node: Optional[str],
+        reason: str,
+        state: dict[str, Any],
+        dedup_key: str,
+        active_disk_ids: set[str],
+        dry_run: bool,
+    ) -> bool:
+        """Eject a confirmed physical optical disc on an un-restartable failure.
+
+        Retryable/transient issues must NEVER call this helper; they keep the disc
+        inserted so auto_ripper can retry automatically.
+        """
+        if dry_run:
+            return False
+        raw_id = (disk_id or "").strip()
+        if not raw_id and device_node:
+            m = re.search(r"(disk\d+)", str(device_node))
+            if m:
+                raw_id = m.group(1)
+        if not raw_id or not re.fullmatch(r"disk\d+", raw_id):
+            return False
+        if raw_id in active_disk_ids:
+            return False
+
+        now = self.now_fn()
+        ejected_map = state.setdefault("auto_ejected_discs", {})
+        prev = ejected_map.get(dedup_key)
+        if isinstance(prev, dict) and (now - float(prev.get("ejected_at_ts") or 0)) < AUTO_EJECT_DEDUP_SECONDS:
+            return False
+
+        dev_path = f"/dev/{raw_id}"
+        try:
+            info_rc, info_out, _ = self.run_cmd(["diskutil", "info", dev_path], 8.0)
+        except Exception:
+            return False
+        if info_rc != 0:
+            return False
+        low_info = (info_out or "").lower()
+        is_optical_hw = any(
+            tok in low_info
+            for tok in ("optical media type:", "optical drive type:", "bd-re", "bd-rom", "dvd-rom", "cd-rom", "bu40n")
+        )
+        if not is_optical_hw:
+            return False
+
+        try:
+            ej_rc, _, _ = self.run_cmd(["diskutil", "eject", dev_path], 15.0)
+        except Exception:
+            return False
+        if ej_rc != 0:
+            return False
+
+        ejected_map[dedup_key] = {
+            "disk_id": raw_id,
+            "reason": reason,
+            "ejected_at_ts": now,
+            "ejected_at_iso": utc_now_iso(),
+        }
+        return True
+
     def scan_once(
         self,
         *,
@@ -2264,6 +2333,7 @@ class AutoRipper:
             decisions: list[ScanDecision] = []
             optical_candidates: list[OpticalVolumeInfo] = []
             unsettled_entries: dict[Path, OpticalVolumeInfo] = {}
+            unreadable_optical_pending: list[OpticalVolumeInfo] = []
             known_paths: set[Path] = set()
 
             mount_table = get_mount_table(run_cmd=self.run_cmd)
@@ -2359,6 +2429,12 @@ class AutoRipper:
                     if last_info.is_optical:
                         optical_candidates.append(last_info)
                     else:
+                        if (
+                            str(last_info.reason or "").startswith("mount_unreadable:")
+                            and (last_info.optical_media_type or last_info.optical_drive_type)
+                            and last_info.disk_id
+                        ):
+                            unreadable_optical_pending.append(last_info)
                         decisions.append(
                             ScanDecision(
                                 target=last_info.mount_path,
@@ -2368,6 +2444,14 @@ class AutoRipper:
                                 volume_name=last_info.volume_name,
                             )
                         )
+            elif unsettled_entries:
+                for entry, last_info in unsettled_entries.items():
+                    if (
+                        str(last_info.reason or "").startswith("mount_unreadable:")
+                        and (last_info.optical_media_type or last_info.optical_drive_type)
+                        and last_info.disk_id
+                    ):
+                        unreadable_optical_pending.append(last_info)
 
             # Smart minimum stability confirmation once optical mounts are readable
             if optical_candidates and effective_debounce > 0 and enabled and not dry_run:
@@ -2457,6 +2541,70 @@ class AutoRipper:
                             log_file=job.get("log_file"),
                         )
                     )
+
+            active_disk_ids: set[str] = set()
+            for drv in drives:
+                if drv.get("active_rip") is not None and drv.get("disk_id"):
+                    active_disk_ids.add(str(drv["disk_id"]))
+            for job in (state.get("launched_jobs") or []):
+                if (
+                    job.get("outcome") in (None, "running")
+                    and _pid_alive(job.get("pid"))
+                    and not (job.get("state_file") and Path(f"{job['state_file']}.exit").is_file())
+                    and job.get("disk_id")
+                ):
+                    active_disk_ids.add(str(job["disk_id"]))
+
+            streaks = state.setdefault("unreadable_optical_streaks", {})
+            healthy_disk_ids = {str(o.disk_id) for o in optical_candidates if o.disk_id}
+            for clear_id in list(streaks.keys()):
+                if clear_id in healthy_disk_ids or clear_id in active_disk_ids:
+                    streaks.pop(clear_id, None)
+
+            now_unreadable = self.now_fn()
+            seen_unreadable_ids: set[str] = set()
+            for uinfo in unreadable_optical_pending:
+                uid = str(uinfo.disk_id or "").strip()
+                if not uid or uid in active_disk_ids:
+                    continue
+                seen_unreadable_ids.add(uid)
+                rec = streaks.get(uid)
+                if not isinstance(rec, dict):
+                    rec = {"first_seen_ts": now_unreadable, "count": 0, "reason": uinfo.reason}
+                rec["count"] = int(rec.get("count") or 0) + 1
+                rec["last_seen_ts"] = now_unreadable
+                rec["reason"] = uinfo.reason
+                streaks[uid] = rec
+                elapsed = now_unreadable - float(rec.get("first_seen_ts") or now_unreadable)
+                if (
+                    rec["count"] >= UNREADABLE_OPTICAL_EJECT_MIN_SCANS
+                    and elapsed >= UNREADABLE_OPTICAL_EJECT_MIN_SECONDS
+                ):
+                    ejected = self._eject_unrecoverable_optical_disc(
+                        disk_id=uid,
+                        device_node=uinfo.device_node,
+                        reason=uinfo.reason,
+                        state=state,
+                        dedup_key=f"unreadable:{uid}",
+                        active_disk_ids=active_disk_ids,
+                        dry_run=dry_run,
+                    )
+                    if ejected:
+                        streaks.pop(uid, None)
+                        decisions.append(
+                            ScanDecision(
+                                target=uinfo.mount_path,
+                                action="skipped",
+                                reason=f"auto_ejected_unreadable:{uinfo.reason}",
+                                disk_id=uid,
+                                volume_name=uinfo.volume_name,
+                                extra={"auto_ejected": True},
+                            )
+                        )
+            for stale_id in list(streaks.keys()):
+                if stale_id not in seen_unreadable_ids:
+                    if (now_unreadable - float((streaks.get(stale_id) or {}).get("last_seen_ts") or 0)) > 600.0:
+                        streaks.pop(stale_id, None)
 
             # Auto-refresh catalog cache before ripping if stale (>6h), offline-safe
             if optical_candidates and not dry_run:
@@ -2552,6 +2700,15 @@ class AutoRipper:
 
                 bad_rec = (state.get("bad_discs") or {}).get(vol_key)
                 if bad_rec and float(bad_rec.get("cooldown_until_ts") or 0) > now:
+                    ejected = self._eject_unrecoverable_optical_disc(
+                        disk_id=opt.disk_id,
+                        device_node=opt.device_node,
+                        reason=f"bad_disc:{bad_rec.get('reason')}",
+                        state=state,
+                        dedup_key=f"bad:{vol_key}:{opt.disk_id or ''}",
+                        active_disk_ids=active_disk_ids,
+                        dry_run=dry_run,
+                    )
                     decisions.append(
                         ScanDecision(
                             target=opt.mount_path,
@@ -2566,6 +2723,7 @@ class AutoRipper:
                             disc_format=meta["disc_format"],
                             target_root=meta["target_root"],
                             tracker_match=tracker_info,
+                            extra={"auto_ejected": True} if ejected else {},
                         )
                     )
                     continue
