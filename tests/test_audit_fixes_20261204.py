@@ -602,3 +602,71 @@ class TestAvatarSelectorAndDriveWedgeFixes(unittest.TestCase):
 
         self.assertEqual(kind, "disc")
         self.assertEqual(payload, fake_info)
+
+
+class TestMultiPartSpecialPlayAllProtection(unittest.TestCase):
+    def test_two_part_special_with_unique_segments_not_dropped_as_playall(self) -> None:
+        """Avatar Book 2 Disc 2/3 shape: a 46m two-part special with its own unique .m2ts
+        segments must NOT be branded as a play-all duplicate even under season_median_s,
+        while the real 3h+ play-all (whose segments are covered by episodes) IS skipped."""
+        titles = {
+            # Single episodes (no-intro subset copies t00..t05 + full copies t08,t10..t15)
+            0: {9: "0:24:34", 11: str(5_400_000_000), 16: "00000.mpls", 26: "101"},
+            1: {9: "0:24:33", 11: str(5_400_000_000), 16: "00001.mpls", 26: "102"},
+            2: {9: "0:24:33", 11: str(5_400_000_000), 16: "00002.mpls", 26: "103"},
+            6: {9: "0:45:39", 11: str(10_100_000_000), 16: "00006.mpls", 26: "104,105"},  # no-intro 2-parter
+            # Real play-all covering ALL episodes + 2-parter
+            7: {9: "3:13:00", 11: str(43_000_000_000), 16: "00007.mpls", 26: "1,101,2,1,102,2,1,104,105,2,1,103,2"},
+            10: {9: "0:24:35", 11: str(5_400_000_000), 16: "00010.mpls", 26: "1,101,2"},
+            11: {9: "0:24:34", 11: str(5_400_000_000), 16: "00011.mpls", 26: "1,102,2"},
+            13: {9: "0:46:27", 11: str(10_300_000_000), 16: "00013.mpls", 26: "1,104,105,2"},  # full 2-parter
+            14: {9: "0:24:36", 11: str(5_400_000_000), 16: "00014.mpls", 26: "1,103,2"},
+        }
+        streams = {tid: {0: {19: "1920x1080"}} for tid in titles}
+        info = {"cinfo": {2: "Avatar_Book_2_Disc_2"}, "titles": titles, "streams": streams}
+        item = QueueItem(
+            title="Avatar - The Last Airbender",
+            type="tv-season",
+            discs=1,
+            target_root="/Volumes/Media/TV Shows/Avatar - The Last Airbender",
+            format="BD",
+            season=2,
+        )
+        # Season 2 already has 24m30s episodes -> season_median_s = 1470
+        pa = selection.play_all_title_ids(info, season_median_s=1470.0)
+        self.assertIn(7, pa)
+        self.assertNotIn(13, pa)
+        self.assertNotIn(6, pa)
+
+        selected = selection.select_titles(item, info, season_median_s=1470.0)
+        # Strict-subset dedup drops t00,t01,t02,t06 and keeps t10,t11,t13 (2-parter!),t14 in play-all order!
+        self.assertEqual(selected, [10, 11, 13, 14])
+
+        sels, skipped = selection.planned_rip_selectors(
+            item, info, selected, skip_extras=True, season_median_s=1470.0
+        )
+        self.assertEqual(skipped, {7})
+        self.assertEqual(sels, ["10", "11", "13", "14"])
+
+    def test_four_part_finale_special_protected_while_real_playall_skipped(self) -> None:
+        """Sozin Comet / 4-part finale (~92m) with unique segments is kept while true disc play-all is skipped."""
+        titles = {
+            0: {9: "0:24:00", 11: str(5_300_000_000), 16: "00000.mpls", 26: "1,201,2"},
+            1: {9: "0:24:00", 11: str(5_300_000_000), 16: "00001.mpls", 26: "1,202,2"},
+            2: {9: "0:24:00", 11: str(5_300_000_000), 16: "00002.mpls", 26: "1,203,2"},
+            3: {9: "1:32:00", 11: str(20_500_000_000), 16: "00003.mpls", 26: "1,204,205,206,207,2"},
+            4: {9: "2:44:00", 11: str(36_400_000_000), 16: "00004.mpls", 26: "1,201,2,1,202,2,1,203,2,1,204,205,206,207,2"},
+        }
+        streams = {tid: {0: {19: "1920x1080"}} for tid in titles}
+        info = {"cinfo": {2: "Avatar_Book_3_Disc_3"}, "titles": titles, "streams": streams}
+        item = QueueItem(
+            title="Avatar - The Last Airbender",
+            type="tv-season",
+            discs=1,
+            target_root="/Volumes/Media/TV Shows/Avatar - The Last Airbender",
+            format="BD",
+            season=3,
+        )
+        pa = selection.play_all_title_ids(info, season_median_s=1440.0)
+        self.assertEqual(pa, {4})
+        self.assertEqual(selection.select_titles(item, info, season_median_s=1440.0), [0, 1, 2, 3])

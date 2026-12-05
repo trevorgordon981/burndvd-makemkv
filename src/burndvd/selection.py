@@ -494,6 +494,51 @@ def _primary_playall_title_id(
     return pa_tid
 
 
+def _standalone_segments_cover_candidate(
+    info: dict,
+    cand_tid: int,
+    standalone_tids: Iterable[int],
+) -> bool | None:
+    """Return True/False when MakeMKV segment maps (attr 26) prove whether standalone
+    titles actually cover `cand_tid` (real play-all compilation) vs `cand_tid` holding
+    its own unique episode segments (e.g. a 46m two-part or 92m four-part special).
+    Returns None when segment maps are unavailable so duration heuristics still apply.
+    """
+    titles = info.get("titles") or {}
+    cand_raw = str((titles.get(cand_tid) or {}).get(26) or "").strip()
+    if not cand_raw:
+        return None
+    cand_segs = {tok.strip() for tok in cand_raw.split(",") if tok.strip()}
+    if not cand_segs:
+        return None
+
+    seg_freq: dict[str, int] = {}
+    standalone_union: set[str] = set()
+    mapped_count = 0
+    for stid in standalone_tids:
+        if stid == cand_tid:
+            continue
+        raw = str((titles.get(stid) or {}).get(26) or "").strip()
+        if not raw:
+            continue
+        segs = {tok.strip() for tok in raw.split(",") if tok.strip()}
+        if not segs:
+            continue
+        mapped_count += 1
+        standalone_union |= segs
+        for tok in segs:
+            seg_freq[tok] = seg_freq.get(tok, 0) + 1
+    if mapped_count < 2:
+        return None
+
+    shared_wrappers = {tok for tok, cnt in seg_freq.items() if cnt >= 2}
+    cand_body = cand_segs - shared_wrappers
+    if not cand_body:
+        cand_body = cand_segs
+    covered = len(cand_body & standalone_union) / float(len(cand_body))
+    return covered >= 0.60
+
+
 def play_all_title_ids(
     info: dict,
     *,
@@ -553,9 +598,12 @@ def play_all_title_ids(
                 # Never brand an in-band single-episode duration as a play-all
                 # compilation of shorter titles.
                 continue
-            others = [od for otid, od in durs if otid != tid]
-            eligible = [od for od in others if d >= PLAY_ALL_MIN_RATIO * od]
+            others_pairs = [(otid, od) for otid, od in durs if otid != tid]
+            eligible_pairs = [(otid, od) for otid, od in others_pairs if d >= PLAY_ALL_MIN_RATIO * od]
+            eligible = [od for _, od in eligible_pairs]
             if len(eligible) < PLAY_ALL_MIN_PARTS:
+                continue
+            if _standalone_segments_cover_candidate(info, tid, [otid for otid, _ in eligible_pairs]) is False:
                 continue
             if expected_disc_episodes is not None and expected_disc_episodes > 0:
                 durs_tids = {otid for otid, _ in durs}
@@ -578,17 +626,36 @@ def play_all_title_ids(
 
     if season_bounds is not None:
         low, high, playall_thr = season_bounds
-        in_band_durs = [
-            float(d)
+        in_band_pairs = [
+            (tid, float(d))
             for tid, d in all_durs
             if tid not in out and low <= d <= high
         ]
+        in_band_tids = [tid for tid, _ in in_band_pairs]
+        in_band_durs = [d for _, d in in_band_pairs]
         for tid, d in all_durs:
             if d > playall_thr and _standalone_covers_playall(
                 d,
                 in_band_durs,
                 expected_disc_episodes=expected_disc_episodes,
             ):
+                if _standalone_segments_cover_candidate(info, tid, in_band_tids) is False:
+                    continue
+                out.add(tid)
+
+    # Segment-exact play-all pass: catch disc-wide play-all titles that combine
+    # single episodes + multi-part specials (e.g. 3 singles + 1 four-part finale)
+    # whenever shorter standalone titles cover the candidate body segments AND duration.
+    if len(durs) >= 3:
+        for tid, d in sorted(durs, key=lambda kv: kv[1], reverse=True):
+            if tid in out or tid in protected:
+                continue
+            shorter = [(otid, od) for otid, od in durs if otid != tid and otid not in out and od < d * 0.90]
+            if len(shorter) < 2:
+                continue
+            if sum(od for _, od in shorter) < d * 0.85:
+                continue
+            if _standalone_segments_cover_candidate(info, tid, [otid for otid, _ in shorter]) is True:
                 out.add(tid)
 
     if protected:
